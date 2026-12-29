@@ -190,6 +190,22 @@ async function initPostgres() {
       PRIMARY KEY (user_id, state_key)
     );
 
+    CREATE TABLE IF NOT EXISTS jee_announcements (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'notice',
+      media_url TEXT,
+      media_type TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS jee_admin_sessions (
+      token_hash TEXT PRIMARY KEY,
+      expires_at BIGINT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
     ALTER TABLE jee_users ADD COLUMN IF NOT EXISTS email_verified INTEGER NOT NULL DEFAULT 1;
 
     CREATE INDEX IF NOT EXISTS idx_jee_sessions_user ON jee_sessions(user_id);
@@ -198,6 +214,7 @@ async function initPostgres() {
     CREATE INDEX IF NOT EXISTS idx_jee_ai_conv_user ON jee_ai_conversations(user_id, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_jee_ai_msg_conv ON jee_ai_messages(conversation_id, created_at ASC);
     CREATE INDEX IF NOT EXISTS idx_jee_presets_user ON jee_custom_presets(user_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_jee_announcements_created ON jee_announcements(created_at DESC);
   `);
 }
 
@@ -336,8 +353,23 @@ async function initSqlite() {
       PRIMARY KEY (user_id, state_key),
       FOREIGN KEY (user_id) REFERENCES jee_users(id) ON DELETE CASCADE
     );
+    CREATE TABLE IF NOT EXISTS jee_announcements (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'notice',
+      media_url TEXT,
+      media_type TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS jee_admin_sessions (
+      token_hash TEXT PRIMARY KEY,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_jee_attempts_user ON jee_attempts(user_id, submitted_at DESC);
     CREATE INDEX IF NOT EXISTS idx_jee_bookmarks_user ON jee_bookmarks(user_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_jee_announcements_created ON jee_announcements(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_jee_ai_conv_user ON jee_ai_conversations(user_id, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_jee_ai_msg_conv ON jee_ai_messages(conversation_id, created_at ASC);
   `);
@@ -511,6 +543,57 @@ export function verifyOtpHash(code, email, expectedHash, salt) {
   const expected = Buffer.from(expectedHash, 'hex');
   if (actual.length !== expected.length) return false;
   return crypto.timingSafeEqual(actual, expected);
+}
+
+export function verifyAdminPin(pinInput) {
+  const candidate = String(pinInput || '').trim();
+  if (!candidate) return false;
+  const expectedPlain = (process.env.ADMIN_PIN || '').trim();
+  const expectedHash = (process.env.ADMIN_PIN_HASH || '').trim().toLowerCase();
+  if (expectedPlain) {
+    const a = crypto.createHash('sha256').update(candidate).digest();
+    const b = crypto.createHash('sha256').update(expectedPlain).digest();
+    return crypto.timingSafeEqual(a, b);
+  }
+  if (expectedHash && /^[a-f0-9]{64}$/.test(expectedHash)) {
+    const a = crypto.createHash('sha256').update(candidate).digest();
+    const b = Buffer.from(expectedHash, 'hex');
+    return crypto.timingSafeEqual(a, b);
+  }
+  return false;
+}
+
+export async function createAdminSession() {
+  const token = crypto.randomBytes(32).toString('hex');
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const now = Date.now();
+  const expiresAt = now + 1000 * 60 * 60 * 12; // 12 hours
+  await execSql(
+    'INSERT INTO jee_admin_sessions (token_hash, expires_at, created_at) VALUES (?, ?, ?)',
+    [tokenHash, expiresAt, new Date(now).toISOString()]
+  );
+  return { token, expiresAt };
+}
+
+export async function verifyAdminSession(token) {
+  if (!token) return false;
+  const tokenHash = crypto.createHash('sha256').update(String(token)).digest('hex');
+  const row = await queryOne(
+    'SELECT token_hash, expires_at FROM jee_admin_sessions WHERE token_hash = ?',
+    [tokenHash]
+  );
+  if (!row) return false;
+  if (Number(row.expires_at) < Date.now()) {
+    await execSql('DELETE FROM jee_admin_sessions WHERE token_hash = ?', [tokenHash]);
+    return false;
+  }
+  return true;
+}
+
+export async function deleteAdminSession(token) {
+  if (!token) return;
+  const tokenHash = crypto.createHash('sha256').update(String(token)).digest('hex');
+  await execSql('DELETE FROM jee_admin_sessions WHERE token_hash = ?', [tokenHash]);
 }
 
 export async function closeDb() {

@@ -105,6 +105,7 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           RELAY_GH_PAT: ${{ secrets.RELAY_GH_PAT }}
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          ADMIN_PIN: ${{ secrets.ADMIN_PIN }}
           PORT: '4000'
           CLOUDFLARED_BIN: /tmp/cloudflared
           RUN_DURATION_SEC: '17400'

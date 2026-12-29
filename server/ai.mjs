@@ -48,11 +48,30 @@ export function getAIEngineStatus() {
 
 function stripThinkTags(text) {
   if (!text) return '';
-  return text
+  let out = text
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .replace(/\\\[([\s\S]*?)\\\]/g, (_m, inner) => `$$${inner}$$`)
-    .replace(/\\\(([\s\S]*?)\\\)/g, (_m, inner) => `$${inner}$`)
-    .trim();
+    .replace(/[\u202f\u00a0\u2009\u200a\u2007\u2008]/g, ' ')
+    .replace(/[\u200b\u200c\u200d\ufeff]/g, '')
+    .replace(/[\u2010\u2011]/g, '-');
+  // Escape-aware conversion of \[...\] and \(...\) so \\[4pt] inside aligned blocks is preserved
+  let res = '';
+  let i = 0;
+  let inDisp = false;
+  let inInl = false;
+  while (i < out.length) {
+    const c = out[i];
+    const n = out[i + 1];
+    if (c === '\\' && n === '\\') { res += '\\\\'; i += 2; continue; }
+    if (c === '\\' && n === '[' && !inDisp && !inInl) { res += '$$'; inDisp = true; i += 2; continue; }
+    if (c === '\\' && n === ']' && inDisp) { res += '$$'; inDisp = false; i += 2; continue; }
+    if (c === '\\' && n === '(' && !inDisp && !inInl) { res += '$'; inInl = true; i += 2; continue; }
+    if (c === '\\' && n === ')' && inInl) { res += '$'; inInl = false; i += 2; continue; }
+    res += c;
+    i += 1;
+  }
+  if (inDisp) res += '\n$$';
+  else if (inInl) res += '$';
+  return res.trim();
 }
 
 function parseJsonLoose(raw) {
@@ -775,7 +794,8 @@ Instructions:
 - Directly and accurately answer the student's exact concept, doubt, numerical, or follow-up question. Never repeat generic welcome menus.
 - Match the student's language naturally (English or clear Hinglish with English scientific terms if they write in Hinglish/Hindi).
 - For calculations/derivations: show crisp numbered steps, verify SI units, signs, and boundary conditions, and end with a bold **Final Answer**.
-- Format equations cleanly using $...$ (inline) and $$...$$ (display) LaTeX. Keep paragraphs tight and readable.
+- Format equations strictly using $...$ (inline) and $$...$$ (display) LaTeX — never use \\[...\\] or \\(...\\), and use plain ASCII spaces instead of narrow no-break spaces. Keep paragraphs tight and readable.
+- Always close every \\begin{aligned}...\\end{aligned} and $$...$$ block cleanly.
 - Never mention any underlying AI provider, API, vendor, or model name.`;
 
     const messages = [
@@ -788,10 +808,10 @@ Instructions:
     ];
 
     const liveText = await callExternalMessages(messages, {
-      maxCompletionTokens: hasMathOrSolve ? 2200 : 1400,
+      maxCompletionTokens: hasMathOrSolve ? 4096 : 2800,
       temperature: hasMathOrSolve ? 0.25 : 0.45,
       reasoningEffort: hasMathOrSolve ? 'medium' : 'low',
-      timeoutMs: 28000,
+      timeoutMs: 36000,
     });
     if (liveText) return { text: liveText, mode: 'live' };
   }

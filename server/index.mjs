@@ -19,6 +19,10 @@ import {
   formatUser,
   getActiveRuntimeServer,
   upsertRuntimeHeartbeat,
+  verifyAdminPin,
+  createAdminSession,
+  verifyAdminSession,
+  deleteAdminSession,
 } from './db.mjs';
 import { sendOtpEmail } from './mailer.mjs';
 import {
@@ -60,7 +64,7 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, X-Admin-Token');
   if (req.method === 'OPTIONS') return res.status(204).end();
   next();
 });
@@ -1776,6 +1780,215 @@ app.delete('/api/bookmarks/:questionId', requireAuth, asyncHandler(async (req, r
 }));
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// System Announcements & Protected Admin Broadcast Console
+// ---------------------------------------------------------------------------
+const ADMIN_RATE_MAP = new Map();
+const VALID_ANNOUNCEMENT_CATS = new Set(['notice', 'update', 'important', 'study']);
+
+function getClientIp(req) {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.socket?.remoteAddress || 'unknown';
+}
+
+function getAdminToken(req) {
+  const hdr = req.headers['x-admin-token'];
+  if (typeof hdr === 'string' && hdr.trim()) return hdr.trim();
+  return null;
+}
+
+async function requireAdmin(req, res, next) {
+  try {
+    const token = getAdminToken(req);
+    const ok = token ? await verifyAdminSession(token) : false;
+    if (!ok) return res.status(401).json({ error: 'Admin session expired or invalid.' });
+    req.adminToken = token;
+    next();
+  } catch {
+    res.status(401).json({ error: 'Admin authentication required.' });
+  }
+}
+
+function validateSafeCdnUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { ok: true, url: '' };
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    return { ok: false, error: 'Please enter a valid http(s) CDN URL.' };
+  }
+  if (!/^https?:$/i.test(parsed.protocol)) {
+    return { ok: false, error: 'Only http(s) CDN links are allowed.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host.endsWith('.local') ||
+    /^(127\.|10\.|192\.168\.|169\.254\.|0\.|::1$|\[::1\]$|fc|fd)/i.test(host) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+  ) {
+    return { ok: false, error: 'Private or local addresses are not allowed.' };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+function classifyMediaByUrlAndMime(url, contentType = '') {
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.startsWith('image/')) return 'image';
+  if (ct.startsWith('video/')) return 'video';
+  if (ct.startsWith('audio/')) return 'audio';
+  if (ct.includes('pdf')) return 'pdf';
+  const clean = String(url || '').split('?')[0].split('#')[0].toLowerCase();
+  if (/\.(png|jpe?g|webp|gif|avif|svg|bmp)$/.test(clean)) return 'image';
+  if (/\.(mp4|webm|mov|m4v|ogv)$/.test(clean)) return 'video';
+  if (/\.(mp3|wav|ogg|m4a|aac|flac|opus)$/.test(clean)) return 'audio';
+  if (/\.pdf$/.test(clean)) return 'pdf';
+  return 'link';
+}
+
+async function detectRemoteMediaType(url) {
+  if (!url) return null;
+  const byExt = classifyMediaByUrlAndMime(url);
+  if (byExt !== 'link') return byExt;
+  try {
+    const res = await fetch(url, {
+      method: 'HEAD',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(4000),
+      headers: { 'User-Agent': 'JEEprakriti-MediaCheck/1.0' },
+    });
+    if (res.ok) {
+      return classifyMediaByUrlAndMime(url, res.headers.get('content-type') || '');
+    }
+  } catch {}
+  return 'link';
+}
+
+function formatAnnouncement(row) {
+  return {
+    id: row.id,
+    title: row.title || '',
+    body: row.body || '',
+    category: row.category || 'notice',
+    mediaUrl: row.media_url || null,
+    mediaType: row.media_type || null,
+    createdAt: row.created_at,
+  };
+}
+
+app.get('/api/announcements', requireAuth, asyncHandler(async (req, res) => {
+  const rows = await queryAll(
+    'SELECT id, title, body, category, media_url, media_type, created_at FROM jee_announcements ORDER BY created_at DESC LIMIT 40'
+  );
+  const seenRow = await queryOne(
+    'SELECT value_json FROM jee_user_state WHERE user_id = ? AND state_key = ?',
+    [req.user.id, 'announcements_seen']
+  );
+  let lastSeenAt = null;
+  if (seenRow?.value_json) {
+    try {
+      const parsed = JSON.parse(seenRow.value_json);
+      lastSeenAt = parsed?.lastSeenAt || null;
+    } catch {}
+  }
+  res.json({
+    announcements: rows.map(formatAnnouncement),
+    lastSeenAt,
+  });
+}));
+
+app.post('/api/announcements/seen', requireAuth, asyncHandler(async (req, res) => {
+  const nowIso = new Date().toISOString();
+  const seenIso = typeof req.body?.lastSeenAt === 'string' && !Number.isNaN(Date.parse(req.body.lastSeenAt))
+    ? new Date(req.body.lastSeenAt).toISOString()
+    : nowIso;
+  const valJson = JSON.stringify({ lastSeenAt: seenIso });
+  await execSql(
+    `INSERT INTO jee_user_state (user_id, state_key, value_json, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT (user_id, state_key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at`,
+    [req.user.id, 'announcements_seen', valJson, nowIso]
+  );
+  res.json({ ok: true, lastSeenAt: seenIso });
+}));
+
+app.post('/api/admin/verify', asyncHandler(async (req, res) => {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const rec = ADMIN_RATE_MAP.get(ip);
+  if (rec && rec.lockedUntil > now) {
+    const mins = Math.max(1, Math.ceil((rec.lockedUntil - now) / 60000));
+    return res.status(429).json({ error: `Too many invalid attempts. Try again in ${mins} min.` });
+  }
+  const pin = String(req.body?.pin || '').trim();
+  if (!verifyAdminPin(pin)) {
+    const fails = rec && now - rec.firstAt < 10 * 60 * 1000 ? rec.fails + 1 : 1;
+    const firstAt = rec && now - rec.firstAt < 10 * 60 * 1000 ? rec.firstAt : now;
+    const lockedUntil = fails >= 5 ? now + 10 * 60 * 1000 : 0;
+    ADMIN_RATE_MAP.set(ip, { fails, firstAt, lockedUntil });
+    return res.status(401).json({ error: 'Incorrect PIN.' });
+  }
+  ADMIN_RATE_MAP.delete(ip);
+  const session = await createAdminSession();
+  res.json({ ok: true, token: session.token, expiresAt: session.expiresAt });
+}));
+
+app.get('/api/admin/session', requireAdmin, asyncHandler(async (_req, res) => {
+  res.json({ ok: true });
+}));
+
+app.post('/api/admin/logout', asyncHandler(async (req, res) => {
+  const token = getAdminToken(req);
+  if (token) await deleteAdminSession(token);
+  res.json({ ok: true });
+}));
+
+app.get('/api/admin/announcements', requireAdmin, asyncHandler(async (_req, res) => {
+  const rows = await queryAll(
+    'SELECT id, title, body, category, media_url, media_type, created_at FROM jee_announcements ORDER BY created_at DESC LIMIT 60'
+  );
+  res.json({ announcements: rows.map(formatAnnouncement) });
+}));
+
+app.post('/api/admin/announcements', requireAdmin, asyncHandler(async (req, res) => {
+  const title = String(req.body?.title || '').trim().slice(0, 140);
+  const body = String(req.body?.body || '').trim().slice(0, 4000);
+  if (!body) return res.status(400).json({ error: 'Message body is required.' });
+  const rawCat = String(req.body?.category || 'notice').trim().toLowerCase();
+  const category = VALID_ANNOUNCEMENT_CATS.has(rawCat) ? rawCat : 'notice';
+
+  const checked = validateSafeCdnUrl(req.body?.mediaUrl || '');
+  if (!checked.ok) return res.status(400).json({ error: checked.error });
+  const mediaUrl = checked.url || null;
+  const mediaType = mediaUrl ? await detectRemoteMediaType(mediaUrl) : null;
+
+  const id = `ann_${crypto.randomBytes(7).toString('hex')}`;
+  const createdAt = new Date().toISOString();
+  await execSql(
+    'INSERT INTO jee_announcements (id, title, body, category, media_url, media_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [id, title, body, category, mediaUrl, mediaType, createdAt]
+  );
+  res.status(201).json({
+    announcement: formatAnnouncement({
+      id,
+      title,
+      body,
+      category,
+      media_url: mediaUrl,
+      media_type: mediaType,
+      created_at: createdAt,
+    }),
+  });
+}));
+
+app.delete('/api/admin/announcements/:id', requireAdmin, asyncHandler(async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  if (!id) return res.status(400).json({ error: 'Invalid announcement id.' });
+  await execSql('DELETE FROM jee_announcements WHERE id = ?', [id]);
+  res.json({ ok: true });
+}));
+
 // Release CDN streaming proxy fallback (fixes strict MIME / Safari / blocked release-assets hosts)
 // Sets exact Content-Type + 1-year immutable Edge Cache while keeping all binaries on GitHub Releases!
 app.get('/api/diagram/:flat', async (req, res) => {
