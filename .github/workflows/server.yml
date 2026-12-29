@@ -1,0 +1,114 @@
+name: JEEprakriti 5h Auto-Restart Server
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Watchdog every 30 minutes: starts server only if no healthy run is currently active
+    - cron: '*/30 * * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'server/**'
+      - 'scripts/**'
+      - 'package.json'
+      - '.github/workflows/server.yml'
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - name: Watchdog check (avoid duplicate scheduled runs)
+        id: guard
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.RELAY_GH_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          node -e '
+            (async () => {
+              const repo = process.env.GITHUB_REPOSITORY;
+              const myId = String(process.env.GITHUB_RUN_ID);
+              const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/server.yml/runs?status=in_progress&per_page=10`, {
+                headers: { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: "application/vnd.github+json", "User-Agent": "watchdog" }
+              });
+              const d = r.ok ? await r.json() : { workflow_runs: [] };
+              const others = (d.workflow_runs || []).filter((x) => String(x.id) !== myId);
+              console.log("OTHER_ACTIVE_RUNS=" + others.length);
+              if (others.length > 0) {
+                require("node:fs").appendFileSync(process.env.GITHUB_OUTPUT, "skip=true\n");
+              }
+            })().catch((e) => console.log("watchdog warning:", e.message));
+          '
+
+      - name: Checkout repository
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Cache node_modules
+        if: steps.guard.outputs.skip != 'true'
+        id: npm-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: jee-server-deps-${{ hashFiles('package.json') }}
+
+      - name: Install server dependencies
+        if: steps.guard.outputs.skip != 'true' && steps.npm-cache.outputs.cache-hit != 'true'
+        run: npm install --omit=dev --no-audit --no-fund
+
+      - name: Cache question bank data
+        if: steps.guard.outputs.skip != 'true'
+        id: data-cache
+        uses: actions/cache@v4
+        with:
+          path: server/data
+          key: jee-bank-data-v1
+
+      - name: Download question bank assets from Release data-v1
+        if: steps.guard.outputs.skip != 'true' && steps.data-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p server/data
+          curl -fsSL "https://github.com/${{ github.repository }}/releases/download/data-v1/questions.json.gz" -o /tmp/questions.json.gz
+          gunzip -f /tmp/questions.json.gz
+          mv /tmp/questions.json server/data/questions.json
+          curl -fsSL "https://github.com/${{ github.repository }}/releases/download/data-v1/syllabus.json" -o server/data/syllabus.json
+          curl -fsSL "https://github.com/${{ github.repository }}/releases/download/data-v1/benchmarks.json" -o server/data/benchmarks.json
+          ls -lh server/data
+
+      - name: Cache cloudflared binary
+        if: steps.guard.outputs.skip != 'true'
+        id: cf-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/cloudflared
+          key: cloudflared-linux-amd64-v1
+
+      - name: Install cloudflared
+        if: steps.guard.outputs.skip != 'true' && steps.cf-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" -o /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+
+      - name: Run JEEprakriti server & 5h rolling tunnel
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          RELAY_GH_PAT: ${{ secrets.RELAY_GH_PAT }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          PORT: '4000'
+          CLOUDFLARED_BIN: /tmp/cloudflared
+          RUN_DURATION_SEC: '17400'
+          GRACE_HANDOFF_SEC: '75'
+        run: |
+          chmod +x /tmp/cloudflared
+          node scripts/runner.mjs

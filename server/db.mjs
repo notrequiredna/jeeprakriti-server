@@ -1,0 +1,393 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import pg from 'pg';
+import { loadEnv, ROOT_DIR } from './env.mjs';
+
+loadEnv();
+
+const { Pool } = pg;
+
+/**
+ * Normalizes postgres:// / postgresql:// URLs whose password may contain
+ * unencoded reserved characters such as `@` or `#` (e.g. `p@ss#word`).
+ */
+export function normalizePostgresUrl(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const schemeMatch = trimmed.match(/^(postgres(?:ql)?:\/\/)(.+)$/i);
+  if (!schemeMatch) return trimmed;
+  const scheme = schemeMatch[1];
+  const rest = schemeMatch[2];
+  // Match the LAST '@' immediately preceding a valid host[:port][/path[?query]]
+  const hostMatch = rest.match(/^(.*)@([A-Za-z0-9.-]+(?::\d+)?(?:[/?].*)?)$/);
+  if (!hostMatch) return trimmed;
+  const creds = hostMatch[1];
+  const hostAndMore = hostMatch[2];
+  const colonIdx = creds.indexOf(':');
+  if (colonIdx === -1) return trimmed;
+  const user = encodeURIComponent(decodeURIComponentSafe(creds.slice(0, colonIdx)));
+  const pass = encodeURIComponent(decodeURIComponentSafe(creds.slice(colonIdx + 1)));
+  return `${scheme}${user}:${pass}@${hostAndMore}`;
+}
+
+function decodeURIComponentSafe(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+const DATABASE_URL = normalizePostgresUrl(process.env.DATABASE_URL || process.env.POSTGRES_URL || '');
+export const DB_MODE = DATABASE_URL ? 'postgres' : 'sqlite';
+
+let pgPool = null;
+let sqliteDb = null;
+let initPromise = null;
+
+function createPgPool() {
+  const isLocal = /localhost|127\.0\.0\.1/.test(DATABASE_URL);
+  return new Pool({
+    connectionString: DATABASE_URL,
+    ssl: isLocal ? false : { rejectUnauthorized: false },
+    max: process.env.VERCEL ? 4 : 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 12000,
+    allowExitOnIdle: Boolean(process.env.VERCEL),
+  });
+}
+
+async function initPostgres() {
+  pgPool = createPgPool();
+  // Create isolated jee_* tables so shared Supabase databases never collide with other apps.
+  await pgPool.query(`
+    CREATE TABLE IF NOT EXISTS jee_users (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL,
+      salt TEXT NOT NULL,
+      target_year TEXT NOT NULL DEFAULT 'JEE 2027',
+      target_percentile DOUBLE PRECISION NOT NULL DEFAULT 99.5,
+      avatar_color TEXT NOT NULL DEFAULT '#F472B6',
+      is_demo INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS jee_sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES jee_users(id) ON DELETE CASCADE,
+      expires_at BIGINT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS jee_attempts (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES jee_users(id) ON DELETE CASCADE,
+      test_id TEXT NOT NULL,
+      test_title TEXT NOT NULL,
+      test_kind TEXT NOT NULL,
+      subject_filter TEXT,
+      mode TEXT NOT NULL DEFAULT 'exam',
+      total_questions INTEGER NOT NULL,
+      attempted_count INTEGER NOT NULL,
+      correct_count INTEGER NOT NULL,
+      wrong_count INTEGER NOT NULL,
+      skipped_count INTEGER NOT NULL,
+      score INTEGER NOT NULL,
+      max_score INTEGER NOT NULL,
+      accuracy DOUBLE PRECISION NOT NULL,
+      duration_sec INTEGER NOT NULL,
+      time_limit_sec INTEGER NOT NULL,
+      predicted_percentile DOUBLE PRECISION,
+      predicted_rank INTEGER,
+      responses_json TEXT NOT NULL,
+      question_ids_json TEXT NOT NULL,
+      chapter_stats_json TEXT NOT NULL,
+      subject_stats_json TEXT NOT NULL,
+      ai_report_json TEXT,
+      submitted_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS jee_bookmarks (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES jee_users(id) ON DELETE CASCADE,
+      question_id TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      folder TEXT NOT NULL DEFAULT 'General',
+      mastery TEXT NOT NULL DEFAULT 'to_revise',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(user_id, question_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS jee_mistake_overrides (
+      user_id TEXT NOT NULL REFERENCES jee_users(id) ON DELETE CASCADE,
+      question_id TEXT NOT NULL,
+      error_tag TEXT NOT NULL,
+      resolved INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, question_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS jee_server_runtime (
+      id TEXT PRIMARY KEY,
+      base_url TEXT NOT NULL,
+      runner TEXT,
+      region TEXT,
+      questions_count INTEGER DEFAULT 0,
+      uptime_sec INTEGER DEFAULT 0,
+      updated_at BIGINT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_jee_sessions_user ON jee_sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_jee_attempts_user ON jee_attempts(user_id, submitted_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_jee_bookmarks_user ON jee_bookmarks(user_id, updated_at DESC);
+  `);
+}
+
+async function initSqlite() {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dataDir = process.env.VERCEL
+    ? path.join(os.tmpdir(), 'jeeignite')
+    : path.join(ROOT_DIR, 'server', 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  const dbPath = path.join(dataDir, 'jeeignite.sqlite');
+  sqliteDb = new DatabaseSync(dbPath);
+  sqliteDb.exec('PRAGMA journal_mode = WAL;');
+  sqliteDb.exec('PRAGMA foreign_keys = ON;');
+  sqliteDb.exec(`
+    CREATE TABLE IF NOT EXISTS jee_users (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL,
+      salt TEXT NOT NULL,
+      target_year TEXT NOT NULL DEFAULT 'JEE 2027',
+      target_percentile REAL NOT NULL DEFAULT 99.5,
+      avatar_color TEXT NOT NULL DEFAULT '#F472B6',
+      is_demo INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS jee_sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES jee_users(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS jee_attempts (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      test_id TEXT NOT NULL,
+      test_title TEXT NOT NULL,
+      test_kind TEXT NOT NULL,
+      subject_filter TEXT,
+      mode TEXT NOT NULL DEFAULT 'exam',
+      total_questions INTEGER NOT NULL,
+      attempted_count INTEGER NOT NULL,
+      correct_count INTEGER NOT NULL,
+      wrong_count INTEGER NOT NULL,
+      skipped_count INTEGER NOT NULL,
+      score INTEGER NOT NULL,
+      max_score INTEGER NOT NULL,
+      accuracy REAL NOT NULL,
+      duration_sec INTEGER NOT NULL,
+      time_limit_sec INTEGER NOT NULL,
+      predicted_percentile REAL,
+      predicted_rank INTEGER,
+      responses_json TEXT NOT NULL,
+      question_ids_json TEXT NOT NULL,
+      chapter_stats_json TEXT NOT NULL,
+      subject_stats_json TEXT NOT NULL,
+      ai_report_json TEXT,
+      submitted_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES jee_users(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS jee_bookmarks (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      question_id TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      folder TEXT NOT NULL DEFAULT 'General',
+      mastery TEXT NOT NULL DEFAULT 'to_revise',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(user_id, question_id),
+      FOREIGN KEY (user_id) REFERENCES jee_users(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS jee_mistake_overrides (
+      user_id TEXT NOT NULL,
+      question_id TEXT NOT NULL,
+      error_tag TEXT NOT NULL,
+      resolved INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, question_id),
+      FOREIGN KEY (user_id) REFERENCES jee_users(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS jee_server_runtime (
+      id TEXT PRIMARY KEY,
+      base_url TEXT NOT NULL,
+      runner TEXT,
+      region TEXT,
+      questions_count INTEGER DEFAULT 0,
+      uptime_sec INTEGER DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_jee_attempts_user ON jee_attempts(user_id, submitted_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_jee_bookmarks_user ON jee_bookmarks(user_id, updated_at DESC);
+  `);
+}
+
+export async function initDb() {
+  if (!initPromise) {
+    initPromise = (DB_MODE === 'postgres' ? initPostgres() : initSqlite()).catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
+}
+
+function toPgSql(sql) {
+  let idx = 0;
+  return sql.replace(/\?/g, () => `$${++idx}`);
+}
+
+export async function queryOne(sql, params = []) {
+  await initDb();
+  if (DB_MODE === 'postgres') {
+    const r = await pgPool.query(toPgSql(sql), params);
+    return r.rows[0] || null;
+  }
+  return sqliteDb.prepare(sql).get(...params) || null;
+}
+
+export async function queryAll(sql, params = []) {
+  await initDb();
+  if (DB_MODE === 'postgres') {
+    const r = await pgPool.query(toPgSql(sql), params);
+    return r.rows;
+  }
+  return sqliteDb.prepare(sql).all(...params);
+}
+
+export async function execSql(sql, params = []) {
+  await initDb();
+  if (DB_MODE === 'postgres') {
+    return pgPool.query(toPgSql(sql), params);
+  }
+  return sqliteDb.prepare(sql).run(...params);
+}
+
+export function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { hash, salt };
+}
+
+export function verifyPassword(password, expectedHash, salt) {
+  const actual = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(expectedHash, 'hex');
+  if (actual.length !== expected.length) return false;
+  return crypto.timingSafeEqual(actual, expected);
+}
+
+export async function createSession(userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const now = Date.now();
+  const expiresAt = now + 1000 * 60 * 60 * 24 * 30; // 30 days
+  await execSql(
+    'INSERT INTO jee_sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)',
+    [tokenHash, userId, expiresAt, new Date(now).toISOString()]
+  );
+  return { token, expiresAt };
+}
+
+export async function getUserByToken(token) {
+  if (!token) return null;
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const row = await queryOne(
+    `SELECT u.id, u.name, u.email, u.target_year, u.target_percentile, u.avatar_color, u.is_demo, u.created_at, s.expires_at
+     FROM jee_sessions s
+     JOIN jee_users u ON u.id = s.user_id
+     WHERE s.token_hash = ?`,
+    [tokenHash]
+  );
+  if (!row) return null;
+  if (Number(row.expires_at) < Date.now()) {
+    await execSql('DELETE FROM jee_sessions WHERE token_hash = ?', [tokenHash]);
+    return null;
+  }
+  return formatUser(row);
+}
+
+export async function deleteSession(token) {
+  if (!token) return;
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  await execSql('DELETE FROM jee_sessions WHERE token_hash = ?', [tokenHash]);
+}
+
+export function formatUser(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    targetYear: row.target_year,
+    targetPercentile: Number(row.target_percentile),
+    avatarColor: row.avatar_color,
+    isDemo: Boolean(row.is_demo),
+    createdAt: row.created_at,
+  };
+}
+
+export async function upsertRuntimeHeartbeat({ id = 'primary', baseUrl, runner = '', region = '', questionsCount = 0, uptimeSec = 0 }) {
+  if (!baseUrl) return;
+  await execSql(
+    `INSERT INTO jee_server_runtime (id, base_url, runner, region, questions_count, uptime_sec, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (id) DO UPDATE SET
+       base_url = EXCLUDED.base_url,
+       runner = EXCLUDED.runner,
+       region = EXCLUDED.region,
+       questions_count = EXCLUDED.questions_count,
+       uptime_sec = EXCLUDED.uptime_sec,
+       updated_at = EXCLUDED.updated_at`,
+    [id, baseUrl, runner, region, Number(questionsCount) || 0, Number(uptimeSec) || 0, Date.now()]
+  );
+}
+
+export async function getActiveRuntimeServer(maxAgeMs = 150000) {
+  const row = await queryOne(
+    'SELECT id, base_url, runner, region, questions_count, uptime_sec, updated_at FROM jee_server_runtime ORDER BY updated_at DESC LIMIT 1'
+  );
+  if (!row) return null;
+  const ageMs = Date.now() - Number(row.updated_at);
+  if (ageMs > maxAgeMs) return null;
+  return {
+    id: row.id,
+    baseUrl: row.base_url,
+    runner: row.runner,
+    region: row.region,
+    questionsCount: Number(row.questions_count) || 0,
+    uptimeSec: Number(row.uptime_sec) || 0,
+    updatedAt: Number(row.updated_at),
+    ageSec: Math.round(ageMs / 1000),
+  };
+}
+
+export async function closeDb() {
+  if (pgPool) {
+    await pgPool.end().catch(() => {});
+    pgPool = null;
+  }
+  if (sqliteDb) {
+    sqliteDb.close();
+    sqliteDb = null;
+  }
+}

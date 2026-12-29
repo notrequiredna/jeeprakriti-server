@@ -1,0 +1,17 @@
+{
+  "name": "jeeprakriti-server",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
+  "scripts": {
+    "start": "node server/index.mjs",
+    "relay": "node scripts/runner.mjs"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "pg": "^8.23.1"
+  }
+}

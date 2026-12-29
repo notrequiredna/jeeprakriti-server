@@ -1,0 +1,336 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { initDb, upsertRuntimeHeartbeat, closeDb, DB_MODE } from '../server/db.mjs';
+
+const PORT = Number(process.env.PORT || 4000);
+const LOCAL_HEALTH = `http://127.0.0.1:${PORT}/api/health`;
+const RUN_DURATION_SEC = Number(process.env.RUN_DURATION_SEC || 17400); // 4h 50m rolling cycle
+const GRACE_HANDOFF_SEC = Number(process.env.GRACE_HANDOFF_SEC || 75);
+const HEARTBEAT_INTERVAL_MS = 30_000;
+const CLOUDFLARED_BIN = process.env.CLOUDFLARED_BIN || 'cloudflared';
+const GH_REPO = (process.env.GITHUB_REPOSITORY || '').trim();
+const GH_RUN_ID = (process.env.GITHUB_RUN_ID || 'local').trim();
+const GH_TOKEN = (process.env.RELAY_GH_PAT || process.env.GITHUB_TOKEN || '').trim();
+const RUNTIME_ID = `relay_${GH_RUN_ID}`;
+const STARTED_AT = Date.now();
+
+let shuttingDown = false;
+let serverProc = null;
+let tunnelProc = null;
+let activeTunnelUrl = '';
+let questionsCount = 0;
+
+function log(msg) {
+  console.log(`[${new Date().toISOString()}] ${msg}`);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function checkHealth(url, timeoutMs = 4500) {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return null;
+    return await res.json().catch(() => null);
+  } catch {
+    return null;
+  }
+}
+
+async function publishReleaseEndpoint(tunnelUrl) {
+  if (!GH_REPO || !GH_TOKEN || !tunnelUrl) return;
+  const headers = {
+    Authorization: `Bearer ${GH_TOKEN}`,
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'JEEprakriti-Relay/1.0',
+  };
+  try {
+    let relRes = await fetch(`https://api.github.com/repos/${GH_REPO}/releases/tags/live`, { headers });
+    let rel;
+    if (relRes.status === 404) {
+      const createRes = await fetch(`https://api.github.com/repos/${GH_REPO}/releases`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tag_name: 'live',
+          name: 'Live Server Endpoint',
+          body: 'Auto-updated active HTTPS tunnel manifest for JEEprakriti (contains zero secrets).',
+          prerelease: false,
+          draft: false,
+        }),
+      });
+      if (!createRes.ok) {
+        log(`Release create skipped: HTTP ${createRes.status}`);
+        return;
+      }
+      rel = await createRes.json();
+    } else if (relRes.ok) {
+      rel = await relRes.json();
+    } else {
+      log(`Release lookup skipped: HTTP ${relRes.status}`);
+      return;
+    }
+
+    // Delete previous endpoint.json asset if present
+    const existing = (rel.assets || []).find((a) => a.name === 'endpoint.json');
+    if (existing) {
+      await fetch(`https://api.github.com/repos/${GH_REPO}/releases/assets/${existing.id}`, {
+        method: 'DELETE',
+        headers,
+      }).catch(() => {});
+    }
+
+    const payload = JSON.stringify({
+      url: tunnelUrl,
+      updatedAt: new Date().toISOString(),
+      runId: GH_RUN_ID,
+      questionsCount,
+      dbMode: DB_MODE,
+    });
+    const uploadUrl = `https://uploads.github.com/repos/${GH_REPO}/releases/${rel.id}/assets?name=endpoint.json`;
+    const upRes = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: {
+        ...headers,
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(payload)),
+      },
+      body: payload,
+    });
+    if (upRes.ok) {
+      log(`Published endpoint.json -> ${tunnelUrl}`);
+    } else {
+      log(`endpoint.json upload status: HTTP ${upRes.status}`);
+    }
+  } catch (err) {
+    log(`endpoint.json publish warning: ${err?.message || err}`);
+  }
+}
+
+async function dispatchNextRun() {
+  if (!GH_REPO || !GH_TOKEN) {
+    log('No GH token available for workflow handoff; relying on cron watchdog.');
+    return false;
+  }
+  try {
+    const res = await fetch(`https://api.github.com/repos/${GH_REPO}/actions/workflows/server.yml/dispatches`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${GH_TOKEN}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'JEEprakriti-Relay/1.0',
+      },
+      body: JSON.stringify({ ref: 'main' }),
+    });
+    if (res.status === 204 || res.ok) {
+      log('Dispatched next 5-hour rolling server run cleanly.');
+      return true;
+    }
+    log(`Dispatch returned HTTP ${res.status}`);
+  } catch (err) {
+    log(`Dispatch warning: ${err?.message || err}`);
+  }
+  return false;
+}
+
+function startApiServer() {
+  log('Starting JEEprakriti Express server...');
+  const proc = spawn(process.execPath, [path.resolve('server/index.mjs')], {
+    env: {
+      ...process.env,
+      PORT: String(PORT),
+      HOST: '0.0.0.0',
+      ENABLE_RUNTIME_HEARTBEAT: '0', // runner.mjs publishes the verified external tunnel URL
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  proc.stdout.on('data', (d) => process.stdout.write(`[api] ${d}`));
+  proc.stderr.on('data', (d) => process.stderr.write(`[api-err] ${d}`));
+  proc.on('exit', (code) => {
+    log(`API process exited (code=${code})`);
+    if (serverProc === proc) serverProc = null;
+  });
+  serverProc = proc;
+}
+
+async function waitForLocalApi(maxWaitMs = 45000) {
+  const start = Date.now();
+  while (Date.now() - start < maxWaitMs && !shuttingDown) {
+    const h = await checkHealth(LOCAL_HEALTH, 3000);
+    if (h?.ok) {
+      questionsCount = Number(h.totalQuestions) || 0;
+      log(`API healthy (questions=${questionsCount}, dbMode=${h.dbMode}, aiMode=${h.aiMode})`);
+      return true;
+    }
+    await sleep(1000);
+  }
+  return false;
+}
+
+async function startTunnel() {
+  if (tunnelProc) {
+    try { tunnelProc.kill('SIGTERM'); } catch {}
+    tunnelProc = null;
+  }
+  log('Launching Cloudflare HTTPS tunnel...');
+  const proc = spawn(CLOUDFLARED_BIN, ['tunnel', '--url', `http://127.0.0.1:${PORT}`, '--no-autoupdate'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  tunnelProc = proc;
+
+  return await new Promise((resolve) => {
+    let resolved = false;
+    const onLine = (chunk) => {
+      const text = chunk.toString('utf8');
+      const m = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+      if (m && !resolved) {
+        resolved = true;
+        resolve(m[0]);
+      }
+    };
+    proc.stdout.on('data', onLine);
+    proc.stderr.on('data', onLine);
+    proc.on('exit', (code) => {
+      log(`Tunnel process exited (code=${code})`);
+      if (tunnelProc === proc) tunnelProc = null;
+      if (!resolved) {
+        resolved = true;
+        resolve('');
+      }
+    });
+    setTimeout(() => {
+      if (!resolved) {
+        resolved = true;
+        resolve('');
+      }
+    }, 30000);
+  });
+}
+
+async function pushHeartbeat(url) {
+  if (!url) return;
+  try {
+    await upsertRuntimeHeartbeat({
+      id: RUNTIME_ID,
+      baseUrl: url,
+      runner: GH_RUN_ID,
+      region: 'github-actions',
+      questionsCount,
+      uptimeSec: Math.round((Date.now() - STARTED_AT) / 1000),
+    });
+  } catch (err) {
+    log(`Heartbeat warning: ${err?.message || err}`);
+  }
+}
+
+async function bootTunnelAndPublish() {
+  for (let attempt = 1; attempt <= 4 && !shuttingDown; attempt++) {
+    const url = await startTunnel();
+    if (!url) {
+      log(`Tunnel URL attempt ${attempt} failed, retrying...`);
+      await sleep(3000);
+      continue;
+    }
+    // Verify tunnel reaches our API externally
+    let reachable = false;
+    for (let i = 0; i < 15 && !shuttingDown; i++) {
+      const h = await checkHealth(`${url}/api/health`, 4000);
+      if (h?.ok) {
+        reachable = true;
+        break;
+      }
+      await sleep(1500);
+    }
+    if (!reachable) {
+      log(`Tunnel ${url} did not pass health check, restarting tunnel...`);
+      continue;
+    }
+    activeTunnelUrl = url;
+    await pushHeartbeat(url);
+    await publishReleaseEndpoint(url);
+    return true;
+  }
+  return false;
+}
+
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log('Shutting down relay runner cleanly...');
+  if (tunnelProc) { try { tunnelProc.kill('SIGTERM'); } catch {} }
+  if (serverProc) { try { serverProc.kill('SIGTERM'); } catch {} }
+  await closeDb();
+  process.exit(0);
+}
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+
+// ---------------------------------------------------------------------------
+// Main supervisor lifecycle
+// ---------------------------------------------------------------------------
+await initDb();
+log(`Database connected (mode=${DB_MODE})`);
+
+startApiServer();
+const ready = await waitForLocalApi();
+if (!ready) {
+  log('FATAL: API server failed to become healthy.');
+  await shutdown();
+  process.exit(1);
+}
+
+const tunnelOk = await bootTunnelAndPublish();
+if (!tunnelOk) {
+  log('FATAL: Unable to establish reachable HTTPS tunnel.');
+  await shutdown();
+  process.exit(1);
+}
+
+log(`Live HTTPS server ready at ${activeTunnelUrl} (cycle=${RUN_DURATION_SEC}s)`);
+
+let consecutiveTunnelFails = 0;
+let handoffDone = false;
+
+while (!shuttingDown) {
+  await sleep(HEARTBEAT_INTERVAL_MS);
+  const elapsedSec = Math.round((Date.now() - STARTED_AT) / 1000);
+
+  // Trigger rolling zero-downtime replacement before GitHub Actions 6h cap
+  if (!handoffDone && elapsedSec >= RUN_DURATION_SEC) {
+    handoffDone = true;
+    await dispatchNextRun();
+    log(`Gracefully serving for ${GRACE_HANDOFF_SEC}s while replacement runner boots...`);
+    const graceEnd = Date.now() + GRACE_HANDOFF_SEC * 1000;
+    while (Date.now() < graceEnd && !shuttingDown) {
+      await pushHeartbeat(activeTunnelUrl);
+      await sleep(15000);
+    }
+    break;
+  }
+
+  // Ensure API process stays healthy
+  if (!serverProc || !(await checkHealth(LOCAL_HEALTH, 4000))) {
+    log('API health check failed — restarting API process...');
+    if (serverProc) { try { serverProc.kill('SIGTERM'); } catch {} }
+    startApiServer();
+    await waitForLocalApi(30000);
+  }
+
+  // Ensure tunnel stays reachable
+  const extHealth = tunnelProc && activeTunnelUrl ? await checkHealth(`${activeTunnelUrl}/api/health`, 6000) : null;
+  if (extHealth?.ok) {
+    consecutiveTunnelFails = 0;
+    await pushHeartbeat(activeTunnelUrl);
+  } else {
+    consecutiveTunnelFails++;
+    log(`Tunnel check missed (${consecutiveTunnelFails}/2)`);
+    if (!tunnelProc || consecutiveTunnelFails >= 2) {
+      consecutiveTunnelFails = 0;
+      await bootTunnelAndPublish();
+    }
+  }
+}
+
+await shutdown();
