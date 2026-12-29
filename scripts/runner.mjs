@@ -241,40 +241,84 @@ async function pushHeartbeat(url) {
   }
 }
 
-async function bootTunnelAndPublish() {
-  for (let attempt = 1; attempt <= 6 && !shuttingDown; attempt++) {
-    const url = await startTunnel(attempt);
-    if (!url) {
-      log(`Tunnel URL attempt ${attempt} failed, retrying...`);
-      await sleep(3000);
-      continue;
-    }
-    log(`Candidate tunnel URL: ${url} — verifying reachability...`);
-    await sleep(3500);
-    // Verify tunnel reaches our API externally (allow DNS propagation)
-    let reachable = false;
-    let lastErr = '';
-    for (let i = 0; i < 18 && !shuttingDown; i++) {
-      const { data: h, err } = await checkHealthVerbose(`${url}/api/health`, 5000);
-      if (h?.ok) {
-        reachable = true;
-        break;
+async function startLocalhostRunTunnel() {
+  if (tunnelProc) {
+    try { tunnelProc.kill('SIGTERM'); } catch {}
+    tunnelProc = null;
+  }
+  tunnelRegistered = false;
+  log('Launching fallback HTTPS tunnel (localhost.run)...');
+  const proc = spawn('ssh', [
+    '-T',
+    '-o', 'BatchMode=yes',
+    '-o', 'ConnectTimeout=15',
+    '-o', 'StrictHostKeyChecking=no',
+    '-o', 'UserKnownHostsFile=/dev/null',
+    '-o', 'ServerAliveInterval=30',
+    '-o', 'ExitOnForwardFailure=yes',
+    '-R', `80:127.0.0.1:${PORT}`,
+    'nokey@localhost.run',
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  tunnelProc = proc;
+
+  return await new Promise((resolve) => {
+    let resolved = false;
+    const onLine = (chunk) => {
+      const text = chunk.toString('utf8');
+      if (/lhr\.life|tunneled|error|refused|denied|failed|closed/i.test(text)) {
+        log(`[lhr] ${text.trim().slice(0, 200)}`);
       }
-      lastErr = err;
-      await sleep(2000);
+      const m = text.match(/https:\/\/[a-z0-9-]+\.lhr\.life/i);
+      if (m && !resolved) {
+        tunnelRegistered = true;
+        resolved = true;
+        resolve(m[0]);
+      }
+    };
+    proc.stdout.on('data', onLine);
+    proc.stderr.on('data', onLine);
+    proc.on('exit', (code) => {
+      log(`Fallback tunnel process exited (code=${code})`);
+      if (tunnelProc === proc) tunnelProc = null;
+      if (!resolved) { resolved = true; resolve(''); }
+    });
+    setTimeout(() => {
+      if (!resolved) { resolved = true; resolve(''); }
+    }, 25000);
+  });
+}
+
+async function verifyAndPublishCandidate(url) {
+  log(`Candidate tunnel URL: ${url} — verifying reachability...`);
+  await sleep(4000);
+  let lastErr = '';
+  for (let i = 0; i < 20 && !shuttingDown; i++) {
+    const { data: h, err } = await checkHealthVerbose(`${url}/api/health`, 5000);
+    if (h?.ok) {
+      activeTunnelUrl = url;
+      await pushHeartbeat(url);
+      await publishReleaseEndpoint(url);
+      return true;
     }
-    if (!reachable && tunnelRegistered && /ENOTFOUND|EAI_AGAIN/i.test(lastErr)) {
-      log(`Tunnel ${url} registered with Cloudflare edge (local runner DNS lag: ${lastErr}) — publishing endpoint!`);
-      reachable = true;
-    }
-    if (!reachable) {
-      log(`Tunnel ${url} did not pass health check (lastErr=${lastErr}, registered=${tunnelRegistered}), restarting tunnel...`);
-      continue;
-    }
-    activeTunnelUrl = url;
-    await pushHeartbeat(url);
-    await publishReleaseEndpoint(url);
-    return true;
+    lastErr = err;
+    await sleep(2500);
+  }
+  log(`Tunnel ${url} did not pass health check (lastErr=${lastErr}, registered=${tunnelRegistered})`);
+  return false;
+}
+
+async function bootTunnelAndPublish() {
+  // Primary: Cloudflare quick tunnel (max 2 attempts to avoid subdomain rate-limiting)
+  for (let attempt = 1; attempt <= 2 && !shuttingDown; attempt++) {
+    const url = await startTunnel(attempt);
+    if (url && (await verifyAndPublishCandidate(url))) return true;
+    await sleep(3000);
+  }
+  // Fallback: localhost.run instant HTTPS tunnel (max 2 attempts)
+  for (let attempt = 1; attempt <= 2 && !shuttingDown; attempt++) {
+    const url = await startLocalhostRunTunnel();
+    if (url && (await verifyAndPublishCandidate(url))) return true;
+    await sleep(3000);
   }
   return false;
 }
@@ -343,12 +387,11 @@ while (!shuttingDown) {
     await waitForLocalApi(30000);
   }
 
-  // Ensure tunnel stays reachable
+  // Ensure tunnel stays reachable (strict real HTTP 200 verification)
   const extRes = tunnelProc && activeTunnelUrl
     ? await checkHealthVerbose(`${activeTunnelUrl}/api/health`, 6000)
     : { data: null, err: 'no-tunnel' };
-  const dnsStubOnly = !extRes.data && tunnelProc && tunnelRegistered && /ENOTFOUND|EAI_AGAIN/i.test(extRes.err);
-  if (extRes.data?.ok || dnsStubOnly) {
+  if (extRes.data?.ok) {
     consecutiveTunnelFails = 0;
     await pushHeartbeat(activeTunnelUrl);
     if (Date.now() - lastEndpointPublishMs >= ENDPOINT_REFRESH_MS) {
