@@ -292,6 +292,8 @@ log(`Live HTTPS server ready at ${activeTunnelUrl} (cycle=${RUN_DURATION_SEC}s)`
 
 let consecutiveTunnelFails = 0;
 let handoffDone = false;
+let lastEndpointPublishMs = Date.now();
+const ENDPOINT_REFRESH_MS = 4 * 60 * 1000; // Refresh Release live/endpoint.json every 4 min
 
 while (!shuttingDown) {
   await sleep(HEARTBEAT_INTERVAL_MS);
@@ -323,12 +325,17 @@ while (!shuttingDown) {
   if (extHealth?.ok) {
     consecutiveTunnelFails = 0;
     await pushHeartbeat(activeTunnelUrl);
+    if (Date.now() - lastEndpointPublishMs >= ENDPOINT_REFRESH_MS) {
+      lastEndpointPublishMs = Date.now();
+      await publishReleaseEndpoint(activeTunnelUrl);
+    }
   } else {
     consecutiveTunnelFails++;
     log(`Tunnel check missed (${consecutiveTunnelFails}/2)`);
     if (!tunnelProc || consecutiveTunnelFails >= 2) {
       consecutiveTunnelFails = 0;
-      await bootTunnelAndPublish();
+      const ok = await bootTunnelAndPublish();
+      if (ok) lastEndpointPublishMs = Date.now();
     }
   }
 }

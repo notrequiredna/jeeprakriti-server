@@ -358,10 +358,28 @@ function toPgSql(sql) {
   return sql.replace(/\?/g, () => `$${++idx}`);
 }
 
+function isTransientPgErr(err) {
+  const msg = String(err?.message || '');
+  return /Connection terminated|timeout|ECONNRESET|EPIPE|57P01|57P02|57P03|08006|08003/i.test(msg);
+}
+
+async function runPgQuery(sql, params) {
+  const pgSql = toPgSql(sql);
+  try {
+    return await pgPool.query(pgSql, params);
+  } catch (err) {
+    if (isTransientPgErr(err)) {
+      await new Promise((r) => setTimeout(r, 250));
+      return pgPool.query(pgSql, params);
+    }
+    throw err;
+  }
+}
+
 export async function queryOne(sql, params = []) {
   await initDb();
   if (DB_MODE === 'postgres') {
-    const r = await pgPool.query(toPgSql(sql), params);
+    const r = await runPgQuery(sql, params);
     return r.rows[0] || null;
   }
   return sqliteDb.prepare(sql).get(...params) || null;
@@ -370,7 +388,7 @@ export async function queryOne(sql, params = []) {
 export async function queryAll(sql, params = []) {
   await initDb();
   if (DB_MODE === 'postgres') {
-    const r = await pgPool.query(toPgSql(sql), params);
+    const r = await runPgQuery(sql, params);
     return r.rows;
   }
   return sqliteDb.prepare(sql).all(...params);
@@ -379,7 +397,7 @@ export async function queryAll(sql, params = []) {
 export async function execSql(sql, params = []) {
   await initDb();
   if (DB_MODE === 'postgres') {
-    return pgPool.query(toPgSql(sql), params);
+    return runPgQuery(sql, params);
   }
   return sqliteDb.prepare(sql).run(...params);
 }

@@ -75,23 +75,31 @@ let relayCache = { url: '', ts: 0 };
 
 async function fetchRelayEndpointFallback() {
   if (!RELAY_ENDPOINT_URL) return '';
-  if (Date.now() - relayCache.ts < 15000 && relayCache.url) return relayCache.url;
+  if (Date.now() - relayCache.ts < 20000 && relayCache.url) return relayCache.url;
   try {
-    const r = await fetch(RELAY_ENDPOINT_URL, {
+    const sep = RELAY_ENDPOINT_URL.includes('?') ? '&' : '?';
+    const r = await fetch(`${RELAY_ENDPOINT_URL}${sep}t=${Date.now()}`, {
       redirect: 'follow',
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(6000),
       headers: { 'User-Agent': 'JEEprakriti-Runtime/1.0', 'Cache-Control': 'no-cache' },
     });
     if (!r.ok) return '';
     const data = await r.json().catch(() => null);
     const url = typeof data?.url === 'string' && data.url.startsWith('https://') ? data.url.replace(/\/+$/, '') : '';
     const updatedMs = data?.updatedAt ? new Date(data.updatedAt).getTime() : Date.now();
-    // Ignore stale endpoints older than 10 minutes
-    if (url && Date.now() - updatedMs < 600000) {
-      relayCache = { url, ts: Date.now() };
-      return url;
+    // Accept endpoints within the 6h GitHub Actions window and verify live /api/health
+    if (url && Date.now() - updatedMs < 6 * 60 * 60 * 1000) {
+      const hr = await fetch(`${url}/api/health`, {
+        signal: AbortSignal.timeout(3500),
+        headers: { 'User-Agent': 'JEEprakriti-Runtime/1.0' },
+      }).catch(() => null);
+      if (hr?.ok) {
+        relayCache = { url, ts: Date.now() };
+        return url;
+      }
     }
   } catch {}
+  relayCache = { url: '', ts: 0 };
   return '';
 }
 
@@ -1823,8 +1831,8 @@ if (fs.existsSync(distDir)) {
 }
 
 // Global JSON error handler for async routes
-app.use((err, _req, res, _next) => {
-  console.error('[api-error]', err?.message || err);
+app.use((err, req, res, _next) => {
+  console.error('[api-error]', req.method, req.originalUrl, err?.code || '', err?.message || err);
   if (res.headersSent) return;
   res.status(500).json({ error: 'Internal server error. Please retry.' });
 });
