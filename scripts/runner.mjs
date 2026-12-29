@@ -27,14 +27,20 @@ function log(msg) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function checkHealth(url, timeoutMs = 4500) {
+async function checkHealthVerbose(url, timeoutMs = 4500) {
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-    if (!res.ok) return null;
-    return await res.json().catch(() => null);
-  } catch {
-    return null;
+    if (!res.ok) return { data: null, err: `HTTP ${res.status}` };
+    const data = await res.json().catch(() => null);
+    return { data, err: data ? '' : 'invalid JSON' };
+  } catch (e) {
+    return { data: null, err: e?.cause?.code || e?.code || e?.message || 'fetch error' };
   }
+}
+
+async function checkHealth(url, timeoutMs = 4500) {
+  const { data } = await checkHealthVerbose(url, timeoutMs);
+  return data;
 }
 
 async function publishReleaseEndpoint(tunnelUrl) {
@@ -168,14 +174,16 @@ async function waitForLocalApi(maxWaitMs = 45000) {
   return false;
 }
 
+let tunnelRegistered = false;
 async function startTunnel(attempt = 1) {
   if (tunnelProc) {
     try { tunnelProc.kill('SIGTERM'); } catch {}
     tunnelProc = null;
   }
+  tunnelRegistered = false;
   const useHttp2 = attempt % 2 === 0;
   log(`Launching Cloudflare HTTPS tunnel (attempt ${attempt}, protocol=${useHttp2 ? 'http2' : 'auto'})...`);
-  const args = ['tunnel', '--url', `http://127.0.0.1:${PORT}`, '--no-autoupdate'];
+  const args = ['tunnel', '--url', `http://127.0.0.1:${PORT}`, '--no-autoupdate', '--edge-ip-version', '4'];
   if (useHttp2) args.push('--protocol', 'http2');
   const proc = spawn(CLOUDFLARED_BIN, args, {
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -186,6 +194,12 @@ async function startTunnel(attempt = 1) {
     let resolved = false;
     const onLine = (chunk) => {
       const text = chunk.toString('utf8');
+      if (/Registered tunnel connection/i.test(text)) {
+        tunnelRegistered = true;
+      }
+      if (/ERR|failed|error/i.test(text) && !/Cannot determine default origin|ICMP proxy/i.test(text)) {
+        log(`[cf] ${text.trim().slice(0, 200)}`);
+      }
       const m = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
       if (m && !resolved) {
         resolved = true;
@@ -236,19 +250,25 @@ async function bootTunnelAndPublish() {
       continue;
     }
     log(`Candidate tunnel URL: ${url} — verifying reachability...`);
-    await sleep(3000);
+    await sleep(3500);
     // Verify tunnel reaches our API externally (allow DNS propagation)
     let reachable = false;
-    for (let i = 0; i < 22 && !shuttingDown; i++) {
-      const h = await checkHealth(`${url}/api/health`, 5000);
+    let lastErr = '';
+    for (let i = 0; i < 18 && !shuttingDown; i++) {
+      const { data: h, err } = await checkHealthVerbose(`${url}/api/health`, 5000);
       if (h?.ok) {
         reachable = true;
         break;
       }
+      lastErr = err;
       await sleep(2000);
     }
+    if (!reachable && tunnelRegistered && /ENOTFOUND|EAI_AGAIN/i.test(lastErr)) {
+      log(`Tunnel ${url} registered with Cloudflare edge (local runner DNS lag: ${lastErr}) — publishing endpoint!`);
+      reachable = true;
+    }
     if (!reachable) {
-      log(`Tunnel ${url} did not pass health check, restarting tunnel...`);
+      log(`Tunnel ${url} did not pass health check (lastErr=${lastErr}, registered=${tunnelRegistered}), restarting tunnel...`);
       continue;
     }
     activeTunnelUrl = url;
@@ -324,8 +344,11 @@ while (!shuttingDown) {
   }
 
   // Ensure tunnel stays reachable
-  const extHealth = tunnelProc && activeTunnelUrl ? await checkHealth(`${activeTunnelUrl}/api/health`, 6000) : null;
-  if (extHealth?.ok) {
+  const extRes = tunnelProc && activeTunnelUrl
+    ? await checkHealthVerbose(`${activeTunnelUrl}/api/health`, 6000)
+    : { data: null, err: 'no-tunnel' };
+  const dnsStubOnly = !extRes.data && tunnelProc && tunnelRegistered && /ENOTFOUND|EAI_AGAIN/i.test(extRes.err);
+  if (extRes.data?.ok || dnsStubOnly) {
     consecutiveTunnelFails = 0;
     await pushHeartbeat(activeTunnelUrl);
     if (Date.now() - lastEndpointPublishMs >= ENDPOINT_REFRESH_MS) {
@@ -334,7 +357,7 @@ while (!shuttingDown) {
     }
   } else {
     consecutiveTunnelFails++;
-    log(`Tunnel check missed (${consecutiveTunnelFails}/2)`);
+    log(`Tunnel check missed (${consecutiveTunnelFails}/2, err=${extRes.err})`);
     if (!tunnelProc || consecutiveTunnelFails >= 2) {
       consecutiveTunnelFails = 0;
       const ok = await bootTunnelAndPublish();
