@@ -11,23 +11,32 @@
 
 const DEFAULT_BASE_URL = 'https://api.groq.com/openai/v1';
 const DEFAULT_MODEL = 'openai/gpt-oss-120b';
+const GROQ_FALLBACK_MODELS = ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b'];
 const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
 
 function getConfig() {
-  const key = (process.env.AI_API_KEY || '').trim();
+  const rawKeys = [
+    process.env.AI_API_KEY || '',
+    process.env.AI_API_KEY_2 || '',
+    process.env.GROQ_API_KEY || '',
+  ]
+    .flatMap((v) => String(v).split(/[,\s]+/))
+    .map((v) => v.trim())
+    .filter((v) => v.length >= 20);
   const baseUrl = (process.env.AI_BASE_URL || DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
+  const isGroq = baseUrl.includes('groq.com');
+  const keys = [...new Set(rawKeys)].filter((k) => (!isGroq || k.startsWith('gsk_')));
   const model = (process.env.AI_MODEL || DEFAULT_MODEL).trim();
   const rawEffort = (process.env.AI_REASONING_EFFORT || 'medium').trim().toLowerCase();
   const reasoningEffort = VALID_EFFORTS.has(rawEffort) ? rawEffort : 'medium';
-  return { key, baseUrl, model, reasoningEffort };
+  const models = isGroq
+    ? [...new Set([model, ...GROQ_FALLBACK_MODELS])]
+    : [model];
+  return { key: keys[0] || '', keys, baseUrl, model, models, reasoningEffort, isGroq };
 }
 
 function isConfiguredForExternalAI() {
-  const { key, baseUrl } = getConfig();
-  if (!key || key.length < 20) return false;
-  // Guard against sending mismatched token formats (e.g. GitHub ghp_ token) to the default endpoint
-  if (baseUrl.includes('groq.com') && !key.startsWith('gsk_')) return false;
-  return true;
+  return getConfig().keys.length > 0;
 }
 
 export function getAIEngineStatus() {
@@ -39,7 +48,11 @@ export function getAIEngineStatus() {
 
 function stripThinkTags(text) {
   if (!text) return '';
-  return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/\\\[([\s\S]*?)\\\]/g, (_m, inner) => `$$${inner}$$`)
+    .replace(/\\\(([\s\S]*?)\\\)/g, (_m, inner) => `$${inner}$`)
+    .trim();
 }
 
 function parseJsonLoose(raw) {
@@ -65,80 +78,88 @@ function parseJsonLoose(raw) {
   }
 }
 
-async function callExternalAI(systemPrompt, userPrompt, opts = {}) {
-  if (!isConfiguredForExternalAI()) return null;
-  const { key, baseUrl, model, reasoningEffort: envEffort } = getConfig();
+async function callExternalMessages(messages, opts = {}) {
+  const cfg = getConfig();
+  if (cfg.keys.length === 0) return null;
   const {
     maxCompletionTokens = 1600,
     temperature = 0.35,
-    reasoningEffort = envEffort,
+    reasoningEffort = cfg.reasoningEffort,
     jsonMode = false,
-    timeoutMs = 22000,
+    timeoutMs = 24000,
   } = opts;
 
-  const isReasoningModel = /gpt-oss|qwen|r1|reasoning/i.test(model);
-  const isGroq = baseUrl.includes('groq.com');
+  for (const key of cfg.keys) {
+    for (const model of cfg.models) {
+      const isReasoningModel = /gpt-oss|qwen|r1|reasoning/i.test(model);
+      const buildPayload = (includeReasoningFlags) => {
+        const payload = {
+          model,
+          temperature,
+          messages,
+        };
+        if (cfg.isGroq || isReasoningModel) {
+          payload.max_completion_tokens = maxCompletionTokens;
+        } else {
+          payload.max_tokens = maxCompletionTokens;
+        }
+        if (jsonMode) {
+          payload.response_format = { type: 'json_object' };
+        }
+        if (includeReasoningFlags && isReasoningModel) {
+          payload.reasoning_effort = VALID_EFFORTS.has(reasoningEffort) ? reasoningEffort : 'medium';
+          if (cfg.isGroq) {
+            payload.reasoning_format = 'hidden';
+          }
+        }
+        return payload;
+      };
 
-  const buildPayload = (includeReasoningFlags) => {
-    const payload = {
-      model,
-      temperature,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-    };
-    if (isGroq || isReasoningModel) {
-      payload.max_completion_tokens = maxCompletionTokens;
-    } else {
-      payload.max_tokens = maxCompletionTokens;
-    }
-    if (jsonMode) {
-      payload.response_format = { type: 'json_object' };
-    }
-    if (includeReasoningFlags && isReasoningModel) {
-      payload.reasoning_effort = VALID_EFFORTS.has(reasoningEffort) ? reasoningEffort : 'medium';
-      if (isGroq) {
-        payload.reasoning_format = 'hidden';
+      const attempt = async (includeReasoningFlags) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${key}`,
+            },
+            body: JSON.stringify(buildPayload(includeReasoningFlags)),
+            signal: controller.signal,
+          });
+          if (!res.ok) return { ok: false, status: res.status, text: '' };
+          const data = await res.json();
+          const content = stripThinkTags(data?.choices?.[0]?.message?.content || '');
+          return { ok: Boolean(content), status: res.status, text: content };
+        } catch {
+          return { ok: false, status: 0, text: '' };
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
+      const first = await attempt(true);
+      if (first.ok) return first.text;
+      if (first.status === 400 && isReasoningModel) {
+        const second = await attempt(false);
+        if (second.ok) return second.text;
       }
+      // On 401/403 rotate immediately to next key instead of trying more models on the bad key
+      if (first.status === 401 || first.status === 403) break;
     }
-    return payload;
-  };
-
-  const attempt = async (includeReasoningFlags) => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const res = await fetch(`${baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${key}`,
-        },
-        body: JSON.stringify(buildPayload(includeReasoningFlags)),
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        return { ok: false, status: res.status, text: '' };
-      }
-      const data = await res.json();
-      const content = stripThinkTags(data?.choices?.[0]?.message?.content || '');
-      return { ok: Boolean(content), status: res.status, text: content };
-    } catch {
-      return { ok: false, status: 0, text: '' };
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-
-  const first = await attempt(true);
-  if (first.ok) return first.text;
-  // Retry once without reasoning flags if provider rejected an optional reasoning field
-  if (first.status === 400 && isReasoningModel) {
-    const second = await attempt(false);
-    if (second.ok) return second.text;
   }
   return null;
+}
+
+async function callExternalAI(systemPrompt, userPrompt, opts = {}) {
+  return callExternalMessages(
+    [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+    opts
+  );
 }
 
 export function buildDeterministicReport(summary) {
@@ -743,48 +764,36 @@ export async function generateTutorChatReply({
     : 'None locked yet';
 
   if (isConfiguredForExternalAI()) {
-    const { key, baseUrl, model, reasoningEffort } = getConfig();
-    const sys = `You are **JEEprakriti AI Tutor**, a calm, razor-sharp JEE Main & Advanced mentor for Physics, Chemistry, and Mathematics.
+    const hasMathOrSolve = /\b(solve|find|derive|prove|calculate|integrate|differentiate|why|how|explain|difference|mechanism|reaction|circuit|force|torque|flux|potential|limit|matrix|vector|probability|equilibrium|entropy|enthalpy|orbital|hybrid)\b|[=+\-*/^]/i.test(cleanMsg);
+    const sys = `You are JEEprakriti AI Tutor, an expert Physics, Chemistry, and Mathematics mentor for JEE Main & Advanced.
 Student: ${studentName} | Target: ${targetYear} (${targetPercentile}%ile)
-Real weak chapters: ${weakLine}
-Strong chapters: ${strongLine}
-Active mistakes: ${profileSummary?.mistakesCount ?? 0} | Time-taking Qs (>=150s): ${profileSummary?.timeTakingCount ?? 0}
-Rules:
-- Use clean $...$ inline LaTeX and $$...$$ display LaTeX for math.
-- Be structured, encouraging, concise, and practical for real JEE exams (+4 / -1 / 0 marking).
-- Never mention any underlying LLM, vendor, API, or model name.`;
+Student weak chapters (use ONLY when asked about progress/weaknesses/study plan): ${weakLine}
+Student strong chapters: ${strongLine}
+Active mistakes: ${profileSummary?.mistakesCount ?? 0}
+
+Instructions:
+- Directly and accurately answer the student's exact concept, doubt, numerical, or follow-up question. Never repeat generic welcome menus.
+- Match the student's language naturally (English or clear Hinglish with English scientific terms if they write in Hinglish/Hindi).
+- For calculations/derivations: show crisp numbered steps, verify SI units, signs, and boundary conditions, and end with a bold **Final Answer**.
+- Format equations cleanly using $...$ (inline) and $$...$$ (display) LaTeX. Keep paragraphs tight and readable.
+- Never mention any underlying AI provider, API, vendor, or model name.`;
 
     const messages = [
       { role: 'system', content: sys },
-      ...history.slice(-10).map((m) => ({
+      ...history.slice(-16).map((m) => ({
         role: m.role === 'assistant' ? 'assistant' : 'user',
-        content: String(m.content || '').slice(0, 2000),
+        content: String(m.content || '').slice(0, 2400),
       })),
       { role: 'user', content: cleanMsg },
     ];
 
-    const isReasoningModel = /gpt-oss|qwen|r1|reasoning/i.test(model);
-    const isGroq = baseUrl.includes('groq.com');
-    const payload = {
-      model,
-      temperature: 0.45,
-      messages,
-      ...(isGroq || isReasoningModel ? { max_completion_tokens: 1800 } : { max_tokens: 1800 }),
-      ...(isReasoningModel ? { reasoning_effort: VALID_EFFORTS.has(reasoningEffort) ? reasoningEffort : 'low', ...(isGroq ? { reasoning_format: 'hidden' } : {}) } : {}),
-    };
-    try {
-      const res = await fetch(`${baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(25000),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const text = stripThinkTags(data?.choices?.[0]?.message?.content || '');
-        if (text) return { text, mode: 'live' };
-      }
-    } catch {}
+    const liveText = await callExternalMessages(messages, {
+      maxCompletionTokens: hasMathOrSolve ? 2200 : 1400,
+      temperature: hasMathOrSolve ? 0.25 : 0.45,
+      reasoningEffort: hasMathOrSolve ? 'medium' : 'low',
+      timeoutMs: 28000,
+    });
+    if (liveText) return { text: liveText, mode: 'live' };
   }
 
   // Smart deterministic JEE mentor fallback (personalized with real Supabase stats!)
@@ -832,12 +841,12 @@ Rules:
     return { mode: 'adaptive-local', text: `### ${kb.title}\n\n${kb.body}${extra}` };
   }
 
-  // 4. Greeting / general prompt
+  // 4. Honest fallback if live AI is momentarily unavailable (avoid repeating a generic canned menu)
   const topicHint = matchingQuestions.length
-    ? `\n\nI also spotted **${matchingQuestions.length}** matching question(s) in the JEEprakriti bank (starting with **${matchingQuestions[0].chapterName}**, ${matchingQuestions[0].shiftLabel || 'PYQ'}). Try searching it inside **PYQ Archive** for timed practice!`
+    ? `\n\nIn the meantime, I found **${matchingQuestions.length}** related PYQ(s) in the bank (starting with **${matchingQuestions[0].chapterName}**, ${matchingQuestions[0].shiftLabel || 'PYQ'}) inside **PYQ Archive**.`
     : '';
   return {
     mode: 'adaptive-local',
-    text: `Hey **${firstName}**! I'm **JEEprakriti AI Tutor**, synced directly to your **${targetYear}** workspace.\n\nYou can ask me about:\n- **Personal Diagnostics:** *"Analyze my weak topics"* or *"Where am I losing marks?"*\n- **Formula & Concept Sheets:** *"Rotational Motion formulas"*, *"Electrostatics Gauss law"*, *"Definite Integration tricks"*, *"Matrices & Determinants"*, *"Thermodynamics"*, *"GOC & Coordination"*, or *"Current Electricity"*\n- **Exam Strategy:** *"Make a 7-day JEE study plan"* or *"How to stop silly negative marks?"*${topicHint}`,
+    text: `I couldn't reach the full live tutor response for **"${cleanMsg.slice(0, 80)}${cleanMsg.length > 80 ? '…' : ''}"** right now — please tap send once more in a few seconds.${topicHint}`,
   };
 }
