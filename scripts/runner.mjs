@@ -168,13 +168,16 @@ async function waitForLocalApi(maxWaitMs = 45000) {
   return false;
 }
 
-async function startTunnel() {
+async function startTunnel(attempt = 1) {
   if (tunnelProc) {
     try { tunnelProc.kill('SIGTERM'); } catch {}
     tunnelProc = null;
   }
-  log('Launching Cloudflare HTTPS tunnel...');
-  const proc = spawn(CLOUDFLARED_BIN, ['tunnel', '--url', `http://127.0.0.1:${PORT}`, '--no-autoupdate'], {
+  const useHttp2 = attempt % 2 === 0;
+  log(`Launching Cloudflare HTTPS tunnel (attempt ${attempt}, protocol=${useHttp2 ? 'http2' : 'auto'})...`);
+  const args = ['tunnel', '--url', `http://127.0.0.1:${PORT}`, '--no-autoupdate'];
+  if (useHttp2) args.push('--protocol', 'http2');
+  const proc = spawn(CLOUDFLARED_BIN, args, {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   tunnelProc = proc;
@@ -225,22 +228,24 @@ async function pushHeartbeat(url) {
 }
 
 async function bootTunnelAndPublish() {
-  for (let attempt = 1; attempt <= 4 && !shuttingDown; attempt++) {
-    const url = await startTunnel();
+  for (let attempt = 1; attempt <= 6 && !shuttingDown; attempt++) {
+    const url = await startTunnel(attempt);
     if (!url) {
       log(`Tunnel URL attempt ${attempt} failed, retrying...`);
       await sleep(3000);
       continue;
     }
-    // Verify tunnel reaches our API externally
+    log(`Candidate tunnel URL: ${url} — verifying reachability...`);
+    await sleep(3000);
+    // Verify tunnel reaches our API externally (allow DNS propagation)
     let reachable = false;
-    for (let i = 0; i < 15 && !shuttingDown; i++) {
-      const h = await checkHealth(`${url}/api/health`, 4000);
+    for (let i = 0; i < 22 && !shuttingDown; i++) {
+      const h = await checkHealth(`${url}/api/health`, 5000);
       if (h?.ok) {
         reachable = true;
         break;
       }
-      await sleep(1500);
+      await sleep(2000);
     }
     if (!reachable) {
       log(`Tunnel ${url} did not pass health check, restarting tunnel...`);
@@ -254,18 +259,18 @@ async function bootTunnelAndPublish() {
   return false;
 }
 
-async function shutdown() {
+async function shutdown(exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
-  log('Shutting down relay runner cleanly...');
+  log(`Shutting down relay runner cleanly (exit=${exitCode})...`);
   if (tunnelProc) { try { tunnelProc.kill('SIGTERM'); } catch {} }
   if (serverProc) { try { serverProc.kill('SIGTERM'); } catch {} }
   await closeDb();
-  process.exit(0);
+  process.exit(exitCode);
 }
 
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
+process.on('SIGTERM', () => shutdown(0));
+process.on('SIGINT', () => shutdown(0));
 
 // ---------------------------------------------------------------------------
 // Main supervisor lifecycle
@@ -277,15 +282,13 @@ startApiServer();
 const ready = await waitForLocalApi();
 if (!ready) {
   log('FATAL: API server failed to become healthy.');
-  await shutdown();
-  process.exit(1);
+  await shutdown(1);
 }
 
 const tunnelOk = await bootTunnelAndPublish();
 if (!tunnelOk) {
   log('FATAL: Unable to establish reachable HTTPS tunnel.');
-  await shutdown();
-  process.exit(1);
+  await shutdown(1);
 }
 
 log(`Live HTTPS server ready at ${activeTunnelUrl} (cycle=${RUN_DURATION_SEC}s)`);
