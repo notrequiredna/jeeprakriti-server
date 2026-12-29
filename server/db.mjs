@@ -156,11 +156,48 @@ async function initPostgres() {
       created_at BIGINT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS jee_ai_conversations (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES jee_users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL DEFAULT 'New Study Chat',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS jee_ai_messages (
+      id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL REFERENCES jee_ai_conversations(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES jee_users(id) ON DELETE CASCADE,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS jee_custom_presets (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES jee_users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      config_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS jee_user_state (
+      user_id TEXT NOT NULL REFERENCES jee_users(id) ON DELETE CASCADE,
+      state_key TEXT NOT NULL,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, state_key)
+    );
+
     ALTER TABLE jee_users ADD COLUMN IF NOT EXISTS email_verified INTEGER NOT NULL DEFAULT 1;
 
     CREATE INDEX IF NOT EXISTS idx_jee_sessions_user ON jee_sessions(user_id);
     CREATE INDEX IF NOT EXISTS idx_jee_attempts_user ON jee_attempts(user_id, submitted_at DESC);
     CREATE INDEX IF NOT EXISTS idx_jee_bookmarks_user ON jee_bookmarks(user_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_jee_ai_conv_user ON jee_ai_conversations(user_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_jee_ai_msg_conv ON jee_ai_messages(conversation_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_jee_presets_user ON jee_custom_presets(user_id, updated_at DESC);
   `);
 }
 
@@ -264,8 +301,45 @@ async function initSqlite() {
       resend_after INTEGER NOT NULL,
       created_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS jee_ai_conversations (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT 'New Study Chat',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES jee_users(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS jee_ai_messages (
+      id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (conversation_id) REFERENCES jee_ai_conversations(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES jee_users(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS jee_custom_presets (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      config_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES jee_users(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS jee_user_state (
+      user_id TEXT NOT NULL,
+      state_key TEXT NOT NULL,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, state_key),
+      FOREIGN KEY (user_id) REFERENCES jee_users(id) ON DELETE CASCADE
+    );
     CREATE INDEX IF NOT EXISTS idx_jee_attempts_user ON jee_attempts(user_id, submitted_at DESC);
     CREATE INDEX IF NOT EXISTS idx_jee_bookmarks_user ON jee_bookmarks(user_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_jee_ai_conv_user ON jee_ai_conversations(user_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_jee_ai_msg_conv ON jee_ai_messages(conversation_id, created_at ASC);
   `);
 }
 

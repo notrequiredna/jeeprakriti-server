@@ -40,6 +40,7 @@ import {
   generateProfileCoach,
   generateLiveInsight,
   generateQuestionHint,
+  generateTutorChatReply,
   getAIEngineStatus,
 } from './ai.mjs';
 
@@ -1430,7 +1431,226 @@ app.post('/api/ai/profile-coach', requireAuth, asyncHandler(async (req, res) => 
     mistakesCount: agg.totalMistakes,
     timeTakingCount: slowIds.size,
   });
+  await execSql(
+    `INSERT INTO jee_user_state (user_id, state_key, value_json, updated_at)
+     VALUES (?, 'study_coach', ?, ?)
+     ON CONFLICT (user_id, state_key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at`,
+    [req.user.id, JSON.stringify(coach), new Date().toISOString()]
+  ).catch(() => {});
   res.json({ coach });
+}));
+
+// ---------------------------------------------------------------------------
+// Persistent AI Study Tutor Chat (PostgreSQL Conversations + Messages)
+// ---------------------------------------------------------------------------
+app.get('/api/ai/conversations', requireAuth, asyncHandler(async (req, res) => {
+  const rows = await queryAll(
+    'SELECT id, title, created_at, updated_at FROM jee_ai_conversations WHERE user_id = ? ORDER BY updated_at DESC LIMIT 50',
+    [req.user.id]
+  );
+  res.json({
+    conversations: rows.map((r) => ({
+      id: r.id,
+      title: r.title,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    })),
+  });
+}));
+
+app.post('/api/ai/conversations', requireAuth, asyncHandler(async (req, res) => {
+  const id = `chat_${crypto.randomBytes(7).toString('hex')}`;
+  const title = String(req.body?.title || 'New Study Chat').trim().slice(0, 80) || 'New Study Chat';
+  const now = new Date().toISOString();
+  await execSql(
+    'INSERT INTO jee_ai_conversations (id, user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    [id, req.user.id, title, now, now]
+  );
+  res.status(201).json({ conversation: { id, title, createdAt: now, updatedAt: now } });
+}));
+
+app.get('/api/ai/conversations/:id/messages', requireAuth, asyncHandler(async (req, res) => {
+  const conv = await queryOne(
+    'SELECT id, title, created_at, updated_at FROM jee_ai_conversations WHERE id = ? AND user_id = ?',
+    [req.params.id, req.user.id]
+  );
+  if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+  const rows = await queryAll(
+    'SELECT id, role, content, created_at FROM jee_ai_messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC',
+    [conv.id, req.user.id]
+  );
+  res.json({
+    conversation: { id: conv.id, title: conv.title, createdAt: conv.created_at, updatedAt: conv.updated_at },
+    messages: rows.map((r) => ({
+      id: r.id,
+      role: r.role,
+      content: r.content,
+      createdAt: r.created_at,
+    })),
+  });
+}));
+
+app.delete('/api/ai/conversations/:id', requireAuth, asyncHandler(async (req, res) => {
+  await execSql('DELETE FROM jee_ai_conversations WHERE id = ? AND user_id = ?', [req.params.id, req.user.id]);
+  res.json({ ok: true });
+}));
+
+app.post('/api/ai/chat', requireAuth, asyncHandler(async (req, res) => {
+  const rawMessage = String(req.body?.message || '').trim().slice(0, 4000);
+  if (!rawMessage) return res.status(400).json({ error: 'Please enter a message.' });
+
+  const nowIso = new Date().toISOString();
+  let convId = req.body?.conversationId ? String(req.body.conversationId) : '';
+  let conv = null;
+  if (convId) {
+    conv = await queryOne(
+      'SELECT id, title, created_at, updated_at FROM jee_ai_conversations WHERE id = ? AND user_id = ?',
+      [convId, req.user.id]
+    );
+  }
+  const autoTitle = rawMessage.replace(/\s+/g, ' ').slice(0, 52) + (rawMessage.length > 52 ? '…' : '');
+  if (!conv) {
+    convId = `chat_${crypto.randomBytes(7).toString('hex')}`;
+    await execSql(
+      'INSERT INTO jee_ai_conversations (id, user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      [convId, req.user.id, autoTitle, nowIso, nowIso]
+    );
+    conv = { id: convId, title: autoTitle, created_at: nowIso, updated_at: nowIso };
+  }
+
+  // Load recent history before inserting current prompt
+  const histRows = await queryAll(
+    'SELECT role, content FROM jee_ai_messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 12',
+    [convId, req.user.id]
+  );
+  const history = histRows.reverse();
+
+  // Persist user message immediately
+  const userMsgId = `msg_${crypto.randomBytes(7).toString('hex')}`;
+  await execSql(
+    'INSERT INTO jee_ai_messages (id, conversation_id, user_id, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    [userMsgId, convId, req.user.id, 'user', rawMessage, nowIso]
+  );
+
+  // Pull live student profile context + matching bank questions
+  const agg = await aggregateUserMistakes(req.user.id);
+  const profileSummary = {
+    totalAttempts: agg.totalAttempts,
+    mistakesCount: agg.totalMistakes,
+    timeTakingCount: 0,
+    weakTopics: agg.chapterHeatmap
+      .filter((c) => c.wrong > 0 || (c.attempts > 0 && c.accuracy < 60))
+      .sort((a, b) => b.severity - a.severity || a.accuracy - b.accuracy)
+      .slice(0, 6),
+    strongTopics: agg.chapterHeatmap
+      .filter((c) => c.correct > 0 && c.accuracy >= 70)
+      .sort((a, b) => b.accuracy - a.accuracy)
+      .slice(0, 4),
+  };
+  const qRes = queryPyqs({ search: rawMessage.split(/\s+/).slice(0, 3).join(' '), limit: '3', page: '1' });
+
+  const aiReply = await generateTutorChatReply({
+    studentName: req.user.name,
+    targetYear: req.user.targetYear,
+    targetPercentile: req.user.targetPercentile,
+    profileSummary,
+    history,
+    message: rawMessage,
+    matchingQuestions: qRes?.items || [],
+  });
+
+  const replyIso = new Date(Date.now() + 1).toISOString();
+  const botMsgId = `msg_${crypto.randomBytes(7).toString('hex')}`;
+  await execSql(
+    'INSERT INTO jee_ai_messages (id, conversation_id, user_id, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    [botMsgId, convId, req.user.id, 'assistant', aiReply.text, replyIso]
+  );
+
+  const nextTitle = conv.title === 'New Study Chat' ? autoTitle : conv.title;
+  await execSql(
+    'UPDATE jee_ai_conversations SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+    [nextTitle, replyIso, convId, req.user.id]
+  );
+
+  res.json({
+    conversation: { id: convId, title: nextTitle, createdAt: conv.created_at, updatedAt: replyIso },
+    userMessage: { id: userMsgId, role: 'user', content: rawMessage, createdAt: nowIso },
+    assistantMessage: { id: botMsgId, role: 'assistant', content: aiReply.text, createdAt: replyIso },
+    mode: aiReply.mode,
+  });
+}));
+
+// ---------------------------------------------------------------------------
+// Persistent Custom Test Blueprints (migrated from localStorage to PostgreSQL)
+// ---------------------------------------------------------------------------
+app.get('/api/presets', requireAuth, asyncHandler(async (req, res) => {
+  const rows = await queryAll(
+    'SELECT id, title, config_json, created_at, updated_at FROM jee_custom_presets WHERE user_id = ? ORDER BY updated_at DESC LIMIT 20',
+    [req.user.id]
+  );
+  res.json({
+    presets: rows.map((r) => {
+      const cfg = JSON.parse(r.config_json || '{}');
+      return { ...cfg, id: r.id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at };
+    }),
+  });
+}));
+
+app.post('/api/presets', requireAuth, asyncHandler(async (req, res) => {
+  const b = req.body || {};
+  const id = b.id && String(b.id).startsWith('p_') ? String(b.id).slice(0, 64) : `p_${crypto.randomBytes(6).toString('hex')}`;
+  const title = String(b.title || 'Custom Test Blueprint').trim().slice(0, 120);
+  const now = new Date().toISOString();
+  const cfg = {
+    chapters: Array.isArray(b.chapters) ? b.chapters.slice(0, 100) : [],
+    qType: b.qType || 'mixed',
+    yearFilter: b.yearFilter || '5yr',
+    difficulty: b.difficulty || 'all',
+    count: Math.min(75, Math.max(5, Number(b.count) || 25)),
+    customTimeMin: b.customTimeMin ? Number(b.customTimeMin) : null,
+    mode: b.mode === 'guided' ? 'guided' : 'exam',
+  };
+  await execSql(
+    `INSERT INTO jee_custom_presets (id, user_id, title, config_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, config_json = EXCLUDED.config_json, updated_at = EXCLUDED.updated_at`,
+    [id, req.user.id, title, JSON.stringify(cfg), now, now]
+  );
+  res.status(201).json({ preset: { id, title, ...cfg, createdAt: now, updatedAt: now } });
+}));
+
+app.delete('/api/presets/:id', requireAuth, asyncHandler(async (req, res) => {
+  await execSql('DELETE FROM jee_custom_presets WHERE id = ? AND user_id = ?', [req.params.id, req.user.id]);
+  res.json({ ok: true });
+}));
+
+// ---------------------------------------------------------------------------
+// Persistent User State (Study Coach plan, saved prefs across devices)
+// ---------------------------------------------------------------------------
+app.get('/api/account/state/:key', requireAuth, asyncHandler(async (req, res) => {
+  const key = String(req.params.key || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  if (!key) return res.status(400).json({ error: 'Invalid state key.' });
+  const row = await queryOne(
+    'SELECT value_json, updated_at FROM jee_user_state WHERE user_id = ? AND state_key = ?',
+    [req.user.id, key]
+  );
+  res.json({
+    value: row ? JSON.parse(row.value_json || 'null') : null,
+    updatedAt: row?.updated_at || null,
+  });
+}));
+
+app.put('/api/account/state/:key', requireAuth, asyncHandler(async (req, res) => {
+  const key = String(req.params.key || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  if (!key) return res.status(400).json({ error: 'Invalid state key.' });
+  const now = new Date().toISOString();
+  await execSql(
+    `INSERT INTO jee_user_state (user_id, state_key, value_json, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT (user_id, state_key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at`,
+    [req.user.id, key, JSON.stringify(req.body?.value ?? null), now]
+  );
+  res.json({ ok: true, updatedAt: now });
 }));
 
 app.get('/api/recommendations', asyncHandler(async (req, res) => {

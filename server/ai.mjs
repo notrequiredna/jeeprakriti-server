@@ -635,3 +635,209 @@ Keep it concise (${isExplain ? 'under 180 words' : 'under 90 words'}), use $...$
     mode: 'hint',
   };
 }
+
+/**
+ * Multi-turn JEE Study Tutor chat engine.
+ * Uses the configured external reasoning model when AI_API_KEY is present,
+ * with a rich, personalized deterministic JEE mentor fallback otherwise.
+ */
+const FORMULA_KNOWLEDGE = [
+  {
+    match: /rotat|torque|moment of inertia|angular momentum|rolling/i,
+    title: 'Rotational Motion — Core JEE Toolkit',
+    body: `Here are the highest-yield equations for **Rotational Motion**:
+
+- **Parallel & Perpendicular Axes:** $I = I_{cm} + Md^2$ and $I_z = I_x + I_y$ (planar lamina)
+- **Rolling Kinetic Energy:** $K = \\frac{1}{2}Mv_{cm}^2\\left(1 + \\frac{k^2}{R^2}\\right)$
+- **Incline Rolling Acceleration:** $a = \\frac{g\\sin\\theta}{1 + k^2/R^2}$ (pure rolling without slipping)
+- **Conservation of Angular Momentum:** $\\vec{\\tau}_{ext} = 0 \\implies I_1\\omega_1 = I_2\\omega_2$
+- **Work-Energy:** $W_{\\text{friction}} = 0$ in pure rolling!
+
+**Common Exam Trap:** Check whether the axis is fixed or moving (instantaneous axis of rotation) before writing $\\tau = I\\alpha$. For a moving pivot, always add the pseudo-torque term if the pivot accelerates.`,
+  },
+  {
+    match: /electrostat|gauss|flux|electric field|potential|capacitor|dipole/i,
+    title: 'Electrostatics & Capacitance — High-Yield Summary',
+    body: `Key relations that appear frequently in JEE Main **Electrostatics**:
+
+- **Gauss's Law:** $\\Phi = \\oint \\vec{E}\\cdot d\\vec{A} = \\frac{q_{in}}{\\varepsilon_0}$ (charge at cube corner contributes $\\frac{q}{8\\varepsilon_0}$; at face centre $\\frac{q}{2\\varepsilon_0}$)
+- **Dipole on Axial / Equatorial Line:** $E_{ax} = \\frac{2kp}{r^3}$, $E_{eq} = \\frac{kp}{r^3}$
+- **Field–Potential Link:** $\\vec{E} = -\\nabla V$ (in 1D, $E = -\\frac{dV}{dx}$)
+- **Capacitor Energy:** $U = \\frac{1}{2}CV^2 = \\frac{q^2}{2C}$
+
+**Quick Check:** Always verify whether the battery stays **connected** ($V$ constant) or **disconnected** ($q$ constant) when inserting a dielectric slab!`,
+  },
+  {
+    match: /integrat|calculus|definite|king|property|area under/i,
+    title: 'Definite Integration — Fastest JEE Tricks',
+    body: `Master these 4 properties to cut **Definite Integration** time in half:
+
+- **King's Property:** $\\int_a^b f(x)\\,dx = \\int_a^b f(a+b-x)\\,dx$
+- **Symmetry:** $\\int_{-a}^a f(x)\\,dx = 0$ for odd $f$, and $2\\int_0^a f(x)\\,dx$ for even $f$
+- **Leibniz Rule:** $\\frac{d}{dx}\\int_{u(x)}^{v(x)} f(t)\\,dt = f(v)v'(x) - f(u)u'(x)$
+- **Walli's Formula:** Rapidly evaluates $\\int_0^{\\pi/2} \\sin^m x \\cos^n x\\,dx$
+
+**Exam Tip:** Whenever you see $\\frac{f(x)}{f(x)+f(a+b-x)}$, King's property almost always evaluates it to $\\frac{b-a}{2}$.`,
+  },
+  {
+    match: /matrix|matrices|determinant|eigen|cayley|adjoint|inverse/i,
+    title: 'Matrices & Determinants — Quick Scoring Rules',
+    body: `Top high-ROI identities for **Matrices & Determinants** ($n \\times n$):
+
+- **Determinant of Adjoint:** $|\\operatorname{adj}(A)| = |A|^{n-1}$
+- **Nested Adjoint:** $|\\operatorname{adj}(\\operatorname{adj}(A))| = |A|^{(n-1)^2}$
+- **Scalar Scaling:** $|kA| = k^n |A|$
+- **Inverse Rule:** $(AB)^{-1} = B^{-1}A^{-1}$ and $A\\cdot \\operatorname{adj}(A) = |A|I$
+- **Cayley-Hamilton:** Every square matrix satisfies its own characteristic equation $|A - \\lambda I| = 0$.
+
+**Shortcut:** Put a quick $2 \\times 2$ diagonal test matrix to double-check exponents in power questions.`,
+  },
+  {
+    match: /thermodyn|carnot|entropy|enthalpy|gibbs|isothermal|adiabatic/i,
+    title: 'Thermodynamics — Sign Convention Mastery',
+    body: `Watch the **Physics vs Chemistry sign convention** in Thermodynamics:
+
+- **Physics:** $\\Delta Q = \\Delta U + W$ (work done **by** gas is $+W$)
+- **Chemistry:** $\\Delta U = q + w$ (work done **on** gas is $+w$)
+- **Adiabatic Reversible:** $PV^\\gamma = \\text{const}$, $TV^{\\gamma-1} = \\text{const}$, $W = \\frac{nR(T_1 - T_2)}{\\gamma - 1}$
+- **Carnot Efficiency:** $\\eta = 1 - \\frac{T_C}{T_H}$ (temperatures strictly in **Kelvin**!)
+- **Gibbs Free Energy:** $\\Delta G = \\Delta H - T\\Delta S$ (spontaneous when $\\Delta G < 0$)`,
+  },
+  {
+    match: /coord|ligand|cft|cfse|isomer|werner|goc|aromatic|acidic|basic|organic/i,
+    title: 'Chemistry High-Yield Revision Anchor',
+    body: `Focus on fast-recall patterns that win **15+ extra minutes** for Maths:
+
+- **CFT Splitting:** $\\Delta_t = \\frac{4}{9}\\Delta_o$; strong-field ligands ($\\text{CN}^-, \\text{CO}, \\text{NO}_2^-$) pair electrons when $\\Delta_o > P$.
+- **Magnetic Moment:** $\\mu = \\sqrt{n(n+2)}\\,\\text{BM}$ ($n$ = unpaired electrons).
+- **GOC Acidic Strength Order:** $-\\text{NO}_2 > -\\text{CN} > -\\text{SO}_3\\text{H} > -\\text{CHO} > -\\text{COR} > -\\text{COOR}$ (check $-M$, $-I$, and ortho effect first!).
+- **Aromaticity (Hückel):** Cyclic, planar, fully conjugated, $(4n+2)\\pi$ electrons.`,
+  },
+  {
+    match: /current|kirchhoff|ohm|wheatstone|rc circuit|meter bridge|resistance/i,
+    title: 'Current Electricity — Fast Circuit Rules',
+    body: `High-frequency **Current Electricity** toolkit:
+
+- **Drift Velocity:** $I = n e A v_d$ and $\\rho = \\frac{m}{ne^2\\tau}$
+- **Balanced Wheatstone Bridge:** $\\frac{R_1}{R_2} = \\frac{R_3}{R_4} \\implies$ zero current through central arm
+- **RC Charging / Discharging:** $q(t) = q_0(1 - e^{-t/RC})$ and $q(t) = q_0 e^{-t/RC}$, time constant $\\tau = RC$
+- **Maximum Power Transfer:** $R_{load} = r_{internal} \\implies P_{max} = \\frac{E^2}{4r}$`,
+  },
+];
+
+export async function generateTutorChatReply({
+  studentName = 'Student',
+  targetYear = 'JEE 2027',
+  targetPercentile = 99.5,
+  profileSummary = null,
+  history = [],
+  message = '',
+  matchingQuestions = [],
+}) {
+  const cleanMsg = String(message || '').trim();
+  const weakLine = profileSummary?.weakTopics?.length
+    ? profileSummary.weakTopics.slice(0, 5).map((t) => `${t.chapterName} (${t.accuracy}% acc, ${t.wrong}W)`).join('; ')
+    : 'No completed tests yet';
+  const strongLine = profileSummary?.strongTopics?.length
+    ? profileSummary.strongTopics.slice(0, 4).map((t) => `${t.chapterName} (${t.accuracy}%)`).join('; ')
+    : 'None locked yet';
+
+  if (isConfiguredForExternalAI()) {
+    const { key, baseUrl, model, reasoningEffort } = getConfig();
+    const sys = `You are **JEEprakriti AI Tutor**, a calm, razor-sharp JEE Main & Advanced mentor for Physics, Chemistry, and Mathematics.
+Student: ${studentName} | Target: ${targetYear} (${targetPercentile}%ile)
+Real weak chapters: ${weakLine}
+Strong chapters: ${strongLine}
+Active mistakes: ${profileSummary?.mistakesCount ?? 0} | Time-taking Qs (>=150s): ${profileSummary?.timeTakingCount ?? 0}
+Rules:
+- Use clean $...$ inline LaTeX and $$...$$ display LaTeX for math.
+- Be structured, encouraging, concise, and practical for real JEE exams (+4 / -1 / 0 marking).
+- Never mention any underlying LLM, vendor, API, or model name.`;
+
+    const messages = [
+      { role: 'system', content: sys },
+      ...history.slice(-10).map((m) => ({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: String(m.content || '').slice(0, 2000),
+      })),
+      { role: 'user', content: cleanMsg },
+    ];
+
+    const isReasoningModel = /gpt-oss|qwen|r1|reasoning/i.test(model);
+    const isGroq = baseUrl.includes('groq.com');
+    const payload = {
+      model,
+      temperature: 0.45,
+      messages,
+      ...(isGroq || isReasoningModel ? { max_completion_tokens: 1800 } : { max_tokens: 1800 }),
+      ...(isReasoningModel ? { reasoning_effort: VALID_EFFORTS.has(reasoningEffort) ? reasoningEffort : 'low', ...(isGroq ? { reasoning_format: 'hidden' } : {}) } : {}),
+    };
+    try {
+      const res = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(25000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const text = stripThinkTags(data?.choices?.[0]?.message?.content || '');
+        if (text) return { text, mode: 'live' };
+      }
+    } catch {}
+  }
+
+  // Smart deterministic JEE mentor fallback (personalized with real Supabase stats!)
+  const firstName = String(studentName || 'Student').split(/\s+/)[0];
+  const lower = cleanMsg.toLowerCase();
+
+  // 1. Weak topics / mistakes / performance analysis
+  if (/weak|mistake|error|score|lose|losing|improve|analy[sz]/i.test(lower)) {
+    const weakList = profileSummary?.weakTopics || [];
+    if (weakList.length === 0) {
+      return {
+        mode: 'adaptive-local',
+        text: `Hi **${firstName}**! I checked your workspace — you haven't submitted a graded mock yet, so I don't have mistake clusters mapped yet.\n\n**Fastest way to unlock personalized guidance:**\n1. Take a **15-min revision sprint** or **Full Mock #1** from **Tests & Mocks**.\n2. Every wrong, rushed ($<45\\text{s}$), and slow ($>150\\text{s}$) question is mapped automatically to your chapter profile.\n3. Ask me *"analyze my weak topics"* right after, and I'll build your exact mark-recovery checklist.`,
+      };
+    }
+    const bullets = weakList
+      .slice(0, 5)
+      .map((t) => `- **${t.chapterName}** — ${t.accuracy}% accuracy (${t.wrong} wrong, avg ${t.avgTimeSec}s/Q)`)
+      .join('\n');
+    const recoverable = Math.min(48, (profileSummary.mistakesCount || 0) * 5);
+    return {
+      mode: 'adaptive-local',
+      text: `Here is your live weakness snapshot, **${firstName}** (${profileSummary.totalAttempts} test(s) analyzed):\n\n${bullets}\n\n**Mark Recovery Target:** Fixing your **${profileSummary.mistakesCount}** active mistakes could recover up to **+${recoverable} marks** ($+4$ correct instead of $-1$ penalty).\n\n**What to do next (45 min total):**\n1. Open **Custom Builder → Load My Weak Topics** and launch a **20-min Focus Sprint**.\n2. Before solving each question, pause 10 seconds to verify units, signs, and domain constraints.\n3. Re-visit **Mistakes** and mark each fixed error as *Resolved*.`,
+    };
+  }
+
+  // 2. Study plan / timetable / strategy / pacing / negative marking
+  if (/plan|schedule|timetable|7[- ]day|week|strategy|time|pace|speed|negative|silly/i.test(lower)) {
+    const focusChapters = (profileSummary?.weakTopics || []).slice(0, 3).map((t) => t.chapterName);
+    const focusLine = focusChapters.length
+      ? `Focusing heavily on your priority gaps: **${focusChapters.join(', ')}**.`
+      : 'Balancing high-yield Class 11 & 12 chapters from 2021–2026 PYQs.';
+    return {
+      mode: 'adaptive-local',
+      text: `Here is a focused **7-Day JEE Plan** tailored for **${targetYear}** (Goal: **${targetPercentile}%ile**).\n${focusLine}\n\n- **Optimal 3-Hour Exam Order:** Chemistry ($35\\text{ min}$) → Physics ($65\\text{ min}$) → Mathematics ($80\\text{ min}$).\n- **Two-Pass Rule:** Skip any question crossing $150\\text{s}$ without a clear path; return in the final 15 minutes.\n- **Day 1–2:** 30-min weak-topic sprints + revise formula flashcards in **Notebook**.\n- **Day 3–4:** Solve 25 recent **2024–2026 PYQs** from high-yield chapters (Current Electricity, Coordination Compounds, Matrices, 3D Geometry).\n- **Day 5:** Full 75-question CBT Mock under real exam conditions.\n- **Day 6:** Deep **Analysis** audit — tag every wrong question as *Silly* vs *Conceptual*.\n- **Day 7:** Re-attempt missed & time-taking questions only (zero new topics).`,
+    };
+  }
+
+  // 3. Topic formula sheets / conceptual lookups
+  const kb = FORMULA_KNOWLEDGE.find((k) => k.match.test(lower));
+  if (kb) {
+    const extra = matchingQuestions.length
+      ? `\n\n**Matching Bank Practice:** Found **${matchingQuestions.length}** related PYQ(s) in your archive — e.g. *${matchingQuestions[0].chapterName}* (${matchingQuestions[0].shiftLabel || 'JEE Main'}). Head to **PYQ Archive** or **Custom Builder** to drill them timed.`
+      : '';
+    return { mode: 'adaptive-local', text: `### ${kb.title}\n\n${kb.body}${extra}` };
+  }
+
+  // 4. Greeting / general prompt
+  const topicHint = matchingQuestions.length
+    ? `\n\nI also spotted **${matchingQuestions.length}** matching question(s) in the JEEprakriti bank (starting with **${matchingQuestions[0].chapterName}**, ${matchingQuestions[0].shiftLabel || 'PYQ'}). Try searching it inside **PYQ Archive** for timed practice!`
+    : '';
+  return {
+    mode: 'adaptive-local',
+    text: `Hey **${firstName}**! I'm **JEEprakriti AI Tutor**, synced directly to your **${targetYear}** workspace.\n\nYou can ask me about:\n- **Personal Diagnostics:** *"Analyze my weak topics"* or *"Where am I losing marks?"*\n- **Formula & Concept Sheets:** *"Rotational Motion formulas"*, *"Electrostatics Gauss law"*, *"Definite Integration tricks"*, *"Matrices & Determinants"*, *"Thermodynamics"*, *"GOC & Coordination"*, or *"Current Electricity"*\n- **Exam Strategy:** *"Make a 7-day JEE study plan"* or *"How to stop silly negative marks?"*${topicHint}`,
+  };
+}
