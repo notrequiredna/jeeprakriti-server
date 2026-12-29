@@ -144,6 +144,20 @@ async function initPostgres() {
       updated_at BIGINT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS jee_email_otps (
+      email TEXT PRIMARY KEY,
+      code_hash TEXT NOT NULL,
+      salt TEXT NOT NULL,
+      purpose TEXT NOT NULL DEFAULT 'register',
+      payload_json TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      expires_at BIGINT NOT NULL,
+      resend_after BIGINT NOT NULL,
+      created_at BIGINT NOT NULL
+    );
+
+    ALTER TABLE jee_users ADD COLUMN IF NOT EXISTS email_verified INTEGER NOT NULL DEFAULT 1;
+
     CREATE INDEX IF NOT EXISTS idx_jee_sessions_user ON jee_sessions(user_id);
     CREATE INDEX IF NOT EXISTS idx_jee_attempts_user ON jee_attempts(user_id, submitted_at DESC);
     CREATE INDEX IF NOT EXISTS idx_jee_bookmarks_user ON jee_bookmarks(user_id, updated_at DESC);
@@ -238,6 +252,17 @@ async function initSqlite() {
       questions_count INTEGER DEFAULT 0,
       uptime_sec INTEGER DEFAULT 0,
       updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS jee_email_otps (
+      email TEXT PRIMARY KEY,
+      code_hash TEXT NOT NULL,
+      salt TEXT NOT NULL,
+      purpose TEXT NOT NULL DEFAULT 'register',
+      payload_json TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      expires_at INTEGER NOT NULL,
+      resend_after INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_jee_attempts_user ON jee_attempts(user_id, submitted_at DESC);
     CREATE INDEX IF NOT EXISTS idx_jee_bookmarks_user ON jee_bookmarks(user_id, updated_at DESC);
@@ -379,6 +404,21 @@ export async function getActiveRuntimeServer(maxAgeMs = 150000) {
     updatedAt: Number(row.updated_at),
     ageSec: Math.round(ageMs / 1000),
   };
+}
+
+export function hashOtp(code, email, salt = crypto.randomBytes(12).toString('hex')) {
+  const hash = crypto.createHash('sha256').update(`${salt}:${String(email).toLowerCase()}:${String(code)}`).digest('hex');
+  return { hash, salt };
+}
+
+export function verifyOtpHash(code, email, expectedHash, salt) {
+  const actual = Buffer.from(
+    crypto.createHash('sha256').update(`${salt}:${String(email).toLowerCase()}:${String(code)}`).digest('hex'),
+    'hex'
+  );
+  const expected = Buffer.from(expectedHash, 'hex');
+  if (actual.length !== expected.length) return false;
+  return crypto.timingSafeEqual(actual, expected);
 }
 
 export async function closeDb() {

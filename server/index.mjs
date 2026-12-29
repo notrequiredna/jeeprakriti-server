@@ -11,6 +11,8 @@ import {
   execSql,
   hashPassword,
   verifyPassword,
+  hashOtp,
+  verifyOtpHash,
   createSession,
   getUserByToken,
   deleteSession,
@@ -18,6 +20,7 @@ import {
   getActiveRuntimeServer,
   upsertRuntimeHeartbeat,
 } from './db.mjs';
+import { sendOtpEmail } from './mailer.mjs';
 import {
   questions,
   syllabus,
@@ -666,7 +669,13 @@ app.get('/api/auth/me', (req, res) => {
   res.json({ user: req.user || null });
 });
 
-app.post('/api/auth/register', asyncHandler(async (req, res) => {
+// Disable direct unverified registration — require Gmail OTP verification
+app.post('/api/auth/register', (_req, res) => {
+  res.status(400).json({ error: 'Email verification is required. Request a 6-digit OTP first.' });
+});
+
+// Step 1: Validate registration fields, save pending hashed OTP in PostgreSQL, send JEEprakriti OTP email
+app.post('/api/auth/register/start', asyncHandler(async (req, res) => {
   const { name, email, password, targetYear = 'JEE 2027', targetPercentile = 99.5, avatarColor = '#F472B6' } = req.body || {};
   const cleanName = String(name || '').trim();
   const cleanEmail = String(email || '').trim().toLowerCase();
@@ -675,21 +684,186 @@ app.post('/api/auth/register', asyncHandler(async (req, res) => {
   if (String(password || '').length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
 
   const exists = await queryOne('SELECT id FROM jee_users WHERE email = ?', [cleanEmail]);
-  if (exists) return res.status(409).json({ error: 'An account with this email already exists.' });
+  if (exists) return res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
 
-  const id = `usr_${crypto.randomBytes(8).toString('hex')}`;
-  const { hash, salt } = hashPassword(String(password));
-  const now = new Date().toISOString();
+  const now = Date.now();
+  const pending = await queryOne('SELECT resend_after FROM jee_email_otps WHERE email = ?', [cleanEmail]);
+  if (pending && Number(pending.resend_after) > now) {
+    const waitSec = Math.ceil((Number(pending.resend_after) - now) / 1000);
+    return res.status(429).json({ error: `Please wait ${waitSec}s before requesting another code.` });
+  }
+
+  const code = String(crypto.randomInt(100000, 999999));
+  const { hash: otpHash, salt: otpSalt } = hashOtp(code, cleanEmail);
+  const { hash: pwHash, salt: pwSalt } = hashPassword(String(password));
+  const payload = JSON.stringify({
+    name: cleanName,
+    passwordHash: pwHash,
+    passwordSalt: pwSalt,
+    targetYear: String(targetYear || 'JEE 2027'),
+    targetPercentile: Math.min(100, Math.max(50, Number(targetPercentile) || 99.5)),
+    avatarColor: String(avatarColor || '#F472B6'),
+  });
+  const expiresAt = now + 10 * 60 * 1000;
+  const resendAfter = now + 30 * 1000;
+
   await execSql(
-    `INSERT INTO jee_users (id, name, email, password_hash, salt, target_year, target_percentile, avatar_color, is_demo, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
-    [id, cleanName, cleanEmail, hash, salt, String(targetYear), Number(targetPercentile) || 99.5, String(avatarColor), now]
+    `INSERT INTO jee_email_otps (email, code_hash, salt, purpose, payload_json, attempts, expires_at, resend_after, created_at)
+     VALUES (?, ?, ?, 'register', ?, 0, ?, ?, ?)
+     ON CONFLICT (email) DO UPDATE SET
+       code_hash = EXCLUDED.code_hash,
+       salt = EXCLUDED.salt,
+       purpose = EXCLUDED.purpose,
+       payload_json = EXCLUDED.payload_json,
+       attempts = 0,
+       expires_at = EXCLUDED.expires_at,
+       resend_after = EXCLUDED.resend_after,
+       created_at = EXCLUDED.created_at`,
+    [cleanEmail, otpHash, otpSalt, payload, expiresAt, resendAfter, now]
   );
+
+  try {
+    await sendOtpEmail({ to: cleanEmail, code, name: cleanName, purpose: 'register' });
+  } catch (err) {
+    await execSql('DELETE FROM jee_email_otps WHERE email = ?', [cleanEmail]).catch(() => {});
+    return res.status(503).json({ error: err?.message || 'Could not send verification email. Please retry.' });
+  }
+
+  res.json({ ok: true, email: cleanEmail, expiresIn: 600, resendIn: 30 });
+}));
+
+// Step 2: Verify 6-digit OTP, create verified student account, and sign in
+app.post('/api/auth/register/verify', asyncHandler(async (req, res) => {
+  const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+  const code = String(req.body?.code || '').replace(/\D/g, '').slice(0, 6);
+  if (!cleanEmail || code.length !== 6) {
+    return res.status(400).json({ error: 'Please enter the 6-digit code sent to your email.' });
+  }
+
+  const otpRow = await queryOne('SELECT * FROM jee_email_otps WHERE email = ? AND purpose = ?', [cleanEmail, 'register']);
+  if (!otpRow || Number(otpRow.expires_at) < Date.now()) {
+    await execSql('DELETE FROM jee_email_otps WHERE email = ?', [cleanEmail]).catch(() => {});
+    return res.status(400).json({ error: 'Verification code expired. Please request a fresh OTP.' });
+  }
+  if (Number(otpRow.attempts) >= 5) {
+    await execSql('DELETE FROM jee_email_otps WHERE email = ?', [cleanEmail]).catch(() => {});
+    return res.status(429).json({ error: 'Too many invalid attempts. Please request a new code.' });
+  }
+  if (!verifyOtpHash(code, cleanEmail, otpRow.code_hash, otpRow.salt)) {
+    await execSql('UPDATE jee_email_otps SET attempts = attempts + 1 WHERE email = ?', [cleanEmail]);
+    return res.status(401).json({ error: 'Incorrect verification code. Please check your inbox and try again.' });
+  }
+
+  const exists = await queryOne('SELECT id FROM jee_users WHERE email = ?', [cleanEmail]);
+  if (exists) {
+    await execSql('DELETE FROM jee_email_otps WHERE email = ?', [cleanEmail]).catch(() => {});
+    return res.status(409).json({ error: 'Account already exists. Please sign in.' });
+  }
+
+  const pendingData = JSON.parse(otpRow.payload_json || '{}');
+  const id = `usr_${crypto.randomBytes(8).toString('hex')}`;
+  const nowIso = new Date().toISOString();
+  await execSql(
+    `INSERT INTO jee_users (id, name, email, password_hash, salt, target_year, target_percentile, avatar_color, is_demo, email_verified, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`,
+    [
+      id,
+      String(pendingData.name || 'Student'),
+      cleanEmail,
+      String(pendingData.passwordHash),
+      String(pendingData.passwordSalt),
+      String(pendingData.targetYear || 'JEE 2027'),
+      Number(pendingData.targetPercentile) || 99.5,
+      String(pendingData.avatarColor || '#F472B6'),
+      nowIso,
+    ]
+  );
+  await execSql('DELETE FROM jee_email_otps WHERE email = ?', [cleanEmail]);
 
   const row = await queryOne('SELECT * FROM jee_users WHERE id = ?', [id]);
   const { token } = await createSession(id);
   setSessionCookie(res, token);
   res.status(201).json({ user: formatUser(row), token });
+}));
+
+// Passwordless Gmail OTP sign-in for existing verified accounts
+app.post('/api/auth/otp/login/start', asyncHandler(async (req, res) => {
+  const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return res.status(400).json({ error: 'Please enter a valid email address.' });
+  }
+  const userRow = await queryOne('SELECT id, name FROM jee_users WHERE email = ?', [cleanEmail]);
+  if (!userRow) {
+    return res.status(404).json({ error: 'No account found with this email. Switch to Create Account to sign up.' });
+  }
+
+  const now = Date.now();
+  const pending = await queryOne('SELECT resend_after FROM jee_email_otps WHERE email = ?', [cleanEmail]);
+  if (pending && Number(pending.resend_after) > now) {
+    const waitSec = Math.ceil((Number(pending.resend_after) - now) / 1000);
+    return res.status(429).json({ error: `Please wait ${waitSec}s before requesting another code.` });
+  }
+
+  const code = String(crypto.randomInt(100000, 999999));
+  const { hash: otpHash, salt: otpSalt } = hashOtp(code, cleanEmail);
+  const expiresAt = now + 10 * 60 * 1000;
+  const resendAfter = now + 30 * 1000;
+
+  await execSql(
+    `INSERT INTO jee_email_otps (email, code_hash, salt, purpose, payload_json, attempts, expires_at, resend_after, created_at)
+     VALUES (?, ?, ?, 'login', NULL, 0, ?, ?, ?)
+     ON CONFLICT (email) DO UPDATE SET
+       code_hash = EXCLUDED.code_hash,
+       salt = EXCLUDED.salt,
+       purpose = 'login',
+       payload_json = NULL,
+       attempts = 0,
+       expires_at = EXCLUDED.expires_at,
+       resend_after = EXCLUDED.resend_after,
+       created_at = EXCLUDED.created_at`,
+    [cleanEmail, otpHash, otpSalt, expiresAt, resendAfter, now]
+  );
+
+  try {
+    await sendOtpEmail({ to: cleanEmail, code, name: userRow.name, purpose: 'login' });
+  } catch (err) {
+    await execSql('DELETE FROM jee_email_otps WHERE email = ?', [cleanEmail]).catch(() => {});
+    return res.status(503).json({ error: err?.message || 'Could not send sign-in code. Please retry.' });
+  }
+
+  res.json({ ok: true, email: cleanEmail, expiresIn: 600, resendIn: 30 });
+}));
+
+app.post('/api/auth/otp/login/verify', asyncHandler(async (req, res) => {
+  const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+  const code = String(req.body?.code || '').replace(/\D/g, '').slice(0, 6);
+  if (!cleanEmail || code.length !== 6) {
+    return res.status(400).json({ error: 'Please enter the 6-digit code sent to your email.' });
+  }
+
+  const otpRow = await queryOne('SELECT * FROM jee_email_otps WHERE email = ? AND purpose = ?', [cleanEmail, 'login']);
+  if (!otpRow || Number(otpRow.expires_at) < Date.now()) {
+    await execSql('DELETE FROM jee_email_otps WHERE email = ?', [cleanEmail]).catch(() => {});
+    return res.status(400).json({ error: 'Sign-in code expired. Please request a fresh OTP.' });
+  }
+  if (Number(otpRow.attempts) >= 5) {
+    await execSql('DELETE FROM jee_email_otps WHERE email = ?', [cleanEmail]).catch(() => {});
+    return res.status(429).json({ error: 'Too many invalid attempts. Please request a new code.' });
+  }
+  if (!verifyOtpHash(code, cleanEmail, otpRow.code_hash, otpRow.salt)) {
+    await execSql('UPDATE jee_email_otps SET attempts = attempts + 1 WHERE email = ?', [cleanEmail]);
+    return res.status(401).json({ error: 'Incorrect sign-in code. Please check and try again.' });
+  }
+
+  const row = await queryOne('SELECT * FROM jee_users WHERE email = ?', [cleanEmail]);
+  if (!row) {
+    return res.status(404).json({ error: 'Account not found.' });
+  }
+  await execSql('DELETE FROM jee_email_otps WHERE email = ?', [cleanEmail]);
+
+  const { token } = await createSession(row.id);
+  setSessionCookie(res, token);
+  res.json({ user: formatUser(row), token });
 }));
 
 app.post('/api/auth/login', asyncHandler(async (req, res) => {
@@ -704,12 +878,9 @@ app.post('/api/auth/login', asyncHandler(async (req, res) => {
   res.json({ user: formatUser(row), token });
 }));
 
-app.post('/api/auth/demo', asyncHandler(async (_req, res) => {
-  const row = await ensureDemoAccount();
-  const { token } = await createSession(row.id);
-  setSessionCookie(res, token);
-  res.json({ user: formatUser(row), token });
-}));
+app.post('/api/auth/demo', (_req, res) => {
+  res.status(403).json({ error: 'Please sign in with your verified email account to enter JEEprakriti.' });
+});
 
 app.post('/api/auth/logout', asyncHandler(async (req, res) => {
   await deleteSession(req.sessionToken);
