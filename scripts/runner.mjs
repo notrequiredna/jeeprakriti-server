@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import https from 'node:https';
 import path from 'node:path';
 import { initDb, upsertRuntimeHeartbeat, closeDb, DB_MODE } from '../server/db.mjs';
 
@@ -27,7 +28,64 @@ function log(msg) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function checkHealthVerbose(url, timeoutMs = 4500) {
+async function resolveHostViaDoh(hostname) {
+  const providers = [
+    `https://1.1.1.1/dns-query?name=${encodeURIComponent(hostname)}&type=A`,
+    `https://dns.google/resolve?name=${encodeURIComponent(hostname)}&type=A`,
+  ];
+  let lastStatus = -1;
+  for (const endpoint of providers) {
+    try {
+      const r = await fetch(endpoint, {
+        headers: { Accept: 'application/dns-json' },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!r.ok) continue;
+      const d = await r.json();
+      lastStatus = Number(d?.Status ?? -1);
+      const ips = (d?.Answer || []).filter((a) => a.type === 1 && a.data).map((a) => a.data);
+      if (ips.length > 0) return { ips, status: 0 };
+    } catch {}
+  }
+  return { ips: [], status: lastStatus };
+}
+
+function checkHealthViaIp(ip, hostname, pathname = '/api/health', timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    const req = https.request(
+      {
+        host: ip,
+        port: 443,
+        path: pathname,
+        method: 'GET',
+        servername: hostname,
+        headers: { Host: hostname, Accept: 'application/json' },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        let body = '';
+        res.on('data', (chunk) => { body += chunk; });
+        res.on('end', () => {
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+            try {
+              const data = JSON.parse(body);
+              resolve({ data, err: data ? '' : 'invalid JSON' });
+            } catch {
+              resolve({ data: null, err: 'invalid JSON' });
+            }
+          } else {
+            resolve({ data: null, err: `HTTP ${res.statusCode}` });
+          }
+        });
+      },
+    );
+    req.on('timeout', () => { req.destroy(); resolve({ data: null, err: 'timeout' }); });
+    req.on('error', (e) => resolve({ data: null, err: e?.code || e?.message || 'tls error' }));
+    req.end();
+  });
+}
+
+async function checkHealthVerbose(url, timeoutMs = 7000) {
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) return { data: null, err: `HTTP ${res.status}` };
@@ -268,7 +326,7 @@ async function startLocalhostRunTunnel() {
       if (/lhr\.life|tunneled|error|refused|denied|failed|closed/i.test(text)) {
         log(`[lhr] ${text.trim().slice(0, 200)}`);
       }
-      const m = text.match(/https:\/\/[a-z0-9-]+\.lhr\.life/i);
+      const m = text.match(/https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.lhr\.life/i);
       if (m && !resolved) {
         tunnelRegistered = true;
         resolved = true;
@@ -289,21 +347,50 @@ async function startLocalhostRunTunnel() {
 }
 
 async function verifyAndPublishCandidate(url) {
-  log(`Candidate tunnel URL: ${url} — verifying reachability...`);
-  await sleep(4000);
-  let lastErr = '';
-  for (let i = 0; i < 20 && !shuttingDown; i++) {
-    const { data: h, err } = await checkHealthVerbose(`${url}/api/health`, 5000);
-    if (h?.ok) {
+  log(`Candidate tunnel URL: ${url} — verifying global DNS & reachability...`);
+  const parsed = new URL(url);
+  let resolvedIps = [];
+  let lastDohStatus = -1;
+  // Wait for global DNS via DoH first so we don't poison systemd-resolved negative cache
+  for (let i = 0; i < 12 && !shuttingDown; i++) {
+    await sleep(i === 0 ? 3000 : 2500);
+    const { ips, status } = await resolveHostViaDoh(parsed.hostname);
+    lastDohStatus = status;
+    if (ips.length > 0) {
+      resolvedIps = ips;
+      log(`DoH resolved ${parsed.hostname} -> ${ips[0]}`);
+      break;
+    }
+  }
+
+  let lastErr = resolvedIps.length === 0 ? `doh-status-${lastDohStatus}` : '';
+  // Always require a real HTTP 200 ok:true health response before publishing
+  for (let i = 0; i < 10 && !shuttingDown; i++) {
+    const direct = await checkHealthVerbose(`${url}/api/health`, 8000);
+    if (direct.data?.ok) {
       activeTunnelUrl = url;
       await pushHeartbeat(url);
       await publishReleaseEndpoint(url);
       return true;
     }
-    lastErr = err;
+    lastErr = direct.err;
+    if (resolvedIps.length > 0 && /ENOTFOUND|EAI_AGAIN/i.test(direct.err)) {
+      const viaIp = await checkHealthViaIp(resolvedIps[0], parsed.hostname, '/api/health', 8000);
+      if (viaIp.data?.ok) {
+        log(`Verified ${url} via DoH IP ${resolvedIps[0]} (local resolver lagged)`);
+        activeTunnelUrl = url;
+        await pushHeartbeat(url);
+        await publishReleaseEndpoint(url);
+        return true;
+      }
+      lastErr = `viaIp:${viaIp.err}`;
+    } else if (resolvedIps.length === 0 && i >= 2) {
+      // DoH never published this subdomain; bail early to try next tunnel
+      break;
+    }
     await sleep(2500);
   }
-  log(`Tunnel ${url} did not pass health check (lastErr=${lastErr}, registered=${tunnelRegistered})`);
+  log(`Tunnel ${url} did not pass health check (lastErr=${lastErr}, dohStatus=${lastDohStatus}, registered=${tunnelRegistered})`);
   return false;
 }
 
@@ -388,9 +475,16 @@ while (!shuttingDown) {
   }
 
   // Ensure tunnel stays reachable (strict real HTTP 200 verification)
-  const extRes = tunnelProc && activeTunnelUrl
-    ? await checkHealthVerbose(`${activeTunnelUrl}/api/health`, 6000)
+  let extRes = tunnelProc && activeTunnelUrl
+    ? await checkHealthVerbose(`${activeTunnelUrl}/api/health`, 9000)
     : { data: null, err: 'no-tunnel' };
+  if (!extRes.data?.ok && activeTunnelUrl && /ENOTFOUND|EAI_AGAIN/i.test(extRes.err)) {
+    const host = new URL(activeTunnelUrl).hostname;
+    const { ips } = await resolveHostViaDoh(host);
+    if (ips.length > 0) {
+      extRes = await checkHealthViaIp(ips[0], host, '/api/health', 9000);
+    }
+  }
   if (extRes.data?.ok) {
     consecutiveTunnelFails = 0;
     await pushHeartbeat(activeTunnelUrl);
