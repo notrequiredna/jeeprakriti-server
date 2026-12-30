@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import express from 'express';
 import { loadEnv, ROOT_DIR } from './env.mjs';
 import {
@@ -52,6 +53,75 @@ loadEnv();
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
+
+// Lightweight built-in gzip compression for API JSON payloads >= 1 KB (zero extra dependencies)
+app.use((req, res, next) => {
+  const accept = req.headers['accept-encoding'] || '';
+  if (!accept.includes('gzip')) return next();
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    if (res.getHeader('Content-Encoding') || res.headersSent) return origJson(body);
+    const serialized = JSON.stringify(body);
+    if (serialized === undefined) return origJson(body);
+    const payload = Buffer.from(serialized);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    if (payload.length < 1024) {
+      res.setHeader('Content-Length', payload.length);
+      return res.send(payload);
+    }
+    zlib.gzip(payload, { level: 5 }, (err, compressed) => {
+      if (err) {
+        return res.send(payload);
+      }
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Length', compressed.length);
+      res.send(compressed);
+    });
+    return res;
+  };
+  next();
+});
+
+// Pre-serialized, pre-gzipped static catalogs computed once at startup for sub-millisecond responses
+const SYLLABUS_BUF = Buffer.from(JSON.stringify(syllabus));
+const SYLLABUS_GZ = zlib.gzipSync(SYLLABUS_BUF, { level: 6 });
+const SYLLABUS_ETAG = `"syl-${crypto.createHash('sha1').update(SYLLABUS_BUF).digest('hex').slice(0, 12)}"`;
+
+const BENCHMARKS_BUF = Buffer.from(JSON.stringify(benchmarks));
+const BENCHMARKS_GZ = zlib.gzipSync(BENCHMARKS_BUF, { level: 6 });
+const BENCHMARKS_ETAG = `"bmk-${crypto.createHash('sha1').update(BENCHMARKS_BUF).digest('hex').slice(0, 12)}"`;
+
+const BANK_STATS_STATIC = {
+  totalQuestions: syllabus.totalQuestions,
+  totalPyq5Yr: syllabus.totalPyq5Yr,
+  total2026: questions.filter((q) => q.year === 2026).length,
+  bySubject: syllabus.bySubject,
+  fullMocksCount: testCatalog.filter((t) => t.kind === 'full-2027').length,
+  class11MocksCount: testCatalog.filter((t) => t.kind === 'class-11').length,
+  class12MocksCount: testCatalog.filter((t) => t.kind === 'class-12').length,
+  partTestsCount: testCatalog.filter((t) => t.kind === 'part-test').length,
+};
+
+let announcementsMemCache = { rows: null, ts: 0 };
+const ANNOUNCEMENTS_MEM_TTL_MS = 25_000;
+
+function sendPrecompressedJson(req, res, rawBuf, gzBuf, etag) {
+  res.setHeader('ETag', etag);
+  res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+  if (req.headers['if-none-match'] === etag) {
+    return res.status(304).end();
+  }
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  if ((req.headers['accept-encoding'] || '').includes('gzip')) {
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('Content-Length', gzBuf.length);
+    return res.send(gzBuf);
+  }
+  res.setHeader('Content-Length', rawBuf.length);
+  return res.send(rawBuf);
+}
 
 // CORS support so frontends (Vercel / custom domains) can talk directly to the 5-hour relay server
 app.use((req, res, next) => {
@@ -297,10 +367,14 @@ async function aggregateUserMistakes(userId) {
   };
 }
 
-async function buildRecommendationsForUser(userId) {
-  const mistakes = userId ? await aggregateUserMistakes(userId) : null;
+async function buildRecommendationsForUser(userId, precomputed = null) {
+  const mistakes = precomputed?.mistakes !== undefined
+    ? precomputed.mistakes
+    : (userId ? await aggregateUserMistakes(userId) : null);
   const weakChapters = mistakes ? mistakes.chapterHeatmap.filter((c) => c.wrong > 0 || c.accuracy < 60).slice(0, 6) : [];
-  const usedIds = userId ? await getUserRecentQuestionIds(userId) : new Set();
+  const usedIds = precomputed?.usedIds !== undefined
+    ? precomputed.usedIds
+    : (userId ? await getUserRecentQuestionIds(userId) : new Set());
 
   const pickFresh = (predicate, limit = 12) => {
     const matches = questions.filter(predicate);
@@ -667,12 +741,12 @@ app.get('/api/runtime', asyncHandler(async (_req, res) => {
   });
 }));
 
-app.get('/api/syllabus', (_req, res) => {
-  res.json(syllabus);
+app.get('/api/syllabus', (req, res) => {
+  sendPrecompressedJson(req, res, SYLLABUS_BUF, SYLLABUS_GZ, SYLLABUS_ETAG);
 });
 
-app.get('/api/benchmarks', (_req, res) => {
-  res.json(benchmarks);
+app.get('/api/benchmarks', (req, res) => {
+  sendPrecompressedJson(req, res, BENCHMARKS_BUF, BENCHMARKS_GZ, BENCHMARKS_ETAG);
 });
 
 // ---------------------------------------------------------------------------
@@ -999,13 +1073,18 @@ app.get('/api/dashboard', asyncHandler(async (req, res) => {
   let trend = [];
   let subjectSummary = { physics: 0, chemistry: 0, mathematics: 0 };
 
+  let precomputedRecs = null;
   if (userId) {
-    const rows = await queryAll(
-      `SELECT id, test_id, test_title, test_kind, total_questions, correct_count, wrong_count, skipped_count,
-              score, max_score, accuracy, duration_sec, predicted_percentile, predicted_rank, subject_stats_json, submitted_at
-       FROM jee_attempts WHERE user_id = ? ORDER BY submitted_at DESC LIMIT 20`,
-      [userId]
-    );
+    const [rows, bmRow, mistakes] = await Promise.all([
+      queryAll(
+        `SELECT id, test_id, test_title, test_kind, total_questions, correct_count, wrong_count, skipped_count,
+                score, max_score, accuracy, duration_sec, predicted_percentile, predicted_rank, subject_stats_json, submitted_at
+         FROM jee_attempts WHERE user_id = ? ORDER BY submitted_at DESC LIMIT 20`,
+        [userId]
+      ),
+      queryOne('SELECT COUNT(*) as c FROM jee_bookmarks WHERE user_id = ?', [userId]),
+      aggregateUserMistakes(userId),
+    ]);
     recentAttempts = rows.map((r) => ({
       id: r.id,
       testId: r.test_id,
@@ -1044,23 +1123,15 @@ app.get('/api/dashboard', asyncHandler(async (req, res) => {
         mathematics: latestSubj.mathematics?.score || 0,
       };
     }
-    const bmRow = await queryOne('SELECT COUNT(*) as c FROM jee_bookmarks WHERE user_id = ?', [userId]);
     bookmarkCount = Number(bmRow?.c || 0);
-    mistakeCount = (await aggregateUserMistakes(userId)).totalMistakes;
+    mistakeCount = mistakes.totalMistakes;
+    const usedIds = new Set(mistakes.items.map((i) => i.question?.id).filter(Boolean));
+    precomputedRecs = { mistakes, usedIds };
   }
 
-  const recs = await buildRecommendationsForUser(userId);
+  const recs = await buildRecommendationsForUser(userId, precomputedRecs);
   res.json({
-    bank: {
-      totalQuestions: syllabus.totalQuestions,
-      totalPyq5Yr: syllabus.totalPyq5Yr,
-      total2026: questions.filter((q) => q.year === 2026).length,
-      bySubject: syllabus.bySubject,
-      fullMocksCount: testCatalog.filter((t) => t.kind === 'full-2027').length,
-      class11MocksCount: testCatalog.filter((t) => t.kind === 'class-11').length,
-      class12MocksCount: testCatalog.filter((t) => t.kind === 'class-12').length,
-      partTestsCount: testCatalog.filter((t) => t.kind === 'part-test').length,
-    },
+    bank: BANK_STATS_STATIC,
     stats: {
       testsTaken: recentAttempts.length,
       bestScore,
@@ -1104,6 +1175,7 @@ app.get('/api/tests', asyncHandler(async (req, res) => {
 app.get('/api/tests/:id/session', (req, res) => {
   const paper = catalogById.get(req.params.id);
   if (!paper) return res.status(404).json({ error: 'Test not found.' });
+  res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
   const mode = req.query.mode === 'guided' ? 'guided' : 'exam';
   const qs = paper.items.map((it) => {
     const q = questionById.get(it.id);
@@ -1878,13 +1950,21 @@ function formatAnnouncement(row) {
 }
 
 app.get('/api/announcements', requireAuth, asyncHandler(async (req, res) => {
-  const rows = await queryAll(
-    'SELECT id, title, body, category, media_url, media_type, created_at FROM jee_announcements ORDER BY created_at DESC LIMIT 40'
-  );
-  const seenRow = await queryOne(
-    'SELECT value_json FROM jee_user_state WHERE user_id = ? AND state_key = ?',
-    [req.user.id, 'announcements_seen']
-  );
+  const useCache = announcementsMemCache.rows && (Date.now() - announcementsMemCache.ts < ANNOUNCEMENTS_MEM_TTL_MS);
+  const [rows, seenRow] = await Promise.all([
+    useCache
+      ? Promise.resolve(announcementsMemCache.rows)
+      : queryAll(
+          'SELECT id, title, body, category, media_url, media_type, created_at FROM jee_announcements ORDER BY created_at DESC LIMIT 40'
+        ).then((r) => {
+          announcementsMemCache = { rows: r, ts: Date.now() };
+          return r;
+        }),
+    queryOne(
+      'SELECT value_json FROM jee_user_state WHERE user_id = ? AND state_key = ?',
+      [req.user.id, 'announcements_seen']
+    ),
+  ]);
   let lastSeenAt = null;
   if (seenRow?.value_json) {
     try {
@@ -1969,6 +2049,7 @@ app.post('/api/admin/announcements', requireAdmin, asyncHandler(async (req, res)
     'INSERT INTO jee_announcements (id, title, body, category, media_url, media_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     [id, title, body, category, mediaUrl, mediaType, createdAt]
   );
+  announcementsMemCache = { rows: null, ts: 0 };
   res.status(201).json({
     announcement: formatAnnouncement({
       id,
@@ -1986,6 +2067,7 @@ app.delete('/api/admin/announcements/:id', requireAdmin, asyncHandler(async (req
   const id = String(req.params.id || '').trim();
   if (!id) return res.status(400).json({ error: 'Invalid announcement id.' });
   await execSql('DELETE FROM jee_announcements WHERE id = ?', [id]);
+  announcementsMemCache = { rows: null, ts: 0 };
   res.json({ ok: true });
 }));
 

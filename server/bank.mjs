@@ -617,6 +617,11 @@ export function isNumericalMatch(userVal, expectedVal) {
   return Math.abs(u - e) <= 0.015;
 }
 
+// Pre-sort once at boot so queryPyqs never re-sorts 12,935 items per request
+const questionsSortedByYear = [...questions].sort(
+  (a, b) => (b.year || 0) - (a.year || 0) || (b.hasDiagram ? 1 : 0) - (a.hasDiagram ? 1 : 0)
+);
+
 export function queryPyqs({
   subject = 'all',
   chapter = 'all',
@@ -629,7 +634,7 @@ export function queryPyqs({
   page = 1,
   limit = 15,
 }) {
-  let pool = questions;
+  let pool = questionsSortedByYear;
   if (subject !== 'all') pool = pool.filter((q) => q.subject === subject);
   if (chapter !== 'all') pool = pool.filter((q) => q.chapter === chapter);
   if (classLevel === '11' || classLevel === '12') {
@@ -656,8 +661,8 @@ export function queryPyqs({
     );
   }
 
-  // Sort: newest year first, diagram questions surfaced naturally
-  const sorted = [...pool].sort((a, b) => (b.year || 0) - (a.year || 0) || (b.hasDiagram ? 1 : 0) - (a.hasDiagram ? 1 : 0));
+  // Already pre-sorted (newest year first)
+  const sorted = pool;
   const total = sorted.length;
   const pageNum = Math.max(1, Number(page) || 1);
   const pageSize = Math.max(5, Math.min(50, Number(limit) || 15));
