@@ -299,6 +299,8 @@ async function pushHeartbeat(url) {
   }
 }
 
+let cfCooldownUntil = 0;
+
 async function startLocalhostRunTunnel() {
   if (tunnelProc) {
     try { tunnelProc.kill('SIGTERM'); } catch {}
@@ -321,16 +323,27 @@ async function startLocalhostRunTunnel() {
 
   return await new Promise((resolve) => {
     let resolved = false;
+    let rotating = false;
     const onLine = (chunk) => {
       const text = chunk.toString('utf8');
       if (/lhr\.life|tunneled|error|refused|denied|failed|closed/i.test(text)) {
         log(`[lhr] ${text.trim().slice(0, 200)}`);
       }
       const m = text.match(/https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.lhr\.life/i);
-      if (m && !resolved) {
-        tunnelRegistered = true;
-        resolved = true;
-        resolve(m[0]);
+      if (m) {
+        if (!resolved) {
+          tunnelRegistered = true;
+          resolved = true;
+          resolve(m[0]);
+        } else if (m[0] !== activeTunnelUrl && !rotating && tunnelProc === proc && !shuttingDown) {
+          // Handle inline localhost.run URL rotation immediately with zero 60s wait
+          rotating = true;
+          const nextUrl = m[0];
+          log(`Inline localhost.run rotation detected -> ${nextUrl}`);
+          verifyAndPublishCandidate(nextUrl)
+            .catch(() => {})
+            .finally(() => { rotating = false; });
+        }
       }
     };
     proc.stdout.on('data', onLine);
@@ -391,21 +404,30 @@ async function verifyAndPublishCandidate(url) {
     await sleep(2500);
   }
   log(`Tunnel ${url} did not pass health check (lastErr=${lastErr}, dohStatus=${lastDohStatus}, registered=${tunnelRegistered})`);
+  if (/trycloudflare\.com/i.test(url) && lastDohStatus === 3) {
+    cfCooldownUntil = Date.now() + 30 * 60_000;
+    log('Cloudflare quick-tunnel DNS returned NXDOMAIN; cooling down for 30m.');
+  }
   return false;
 }
 
 async function bootTunnelAndPublish() {
-  // Primary: Cloudflare quick tunnel (max 2 attempts to avoid subdomain rate-limiting)
-  for (let attempt = 1; attempt <= 2 && !shuttingDown; attempt++) {
-    const url = await startTunnel(attempt);
-    if (url && (await verifyAndPublishCandidate(url))) return true;
-    await sleep(3000);
+  // Primary: Cloudflare quick tunnel (skipped while in NXDOMAIN cooldown)
+  if (Date.now() >= cfCooldownUntil) {
+    for (let attempt = 1; attempt <= 2 && !shuttingDown; attempt++) {
+      const url = await startTunnel(attempt);
+      if (url && (await verifyAndPublishCandidate(url))) return true;
+      if (Date.now() < cfCooldownUntil) break;
+      await sleep(2500);
+    }
+  } else {
+    log('Skipping Cloudflare quick tunnel (in 30m NXDOMAIN cooldown).');
   }
   // Fallback: localhost.run instant HTTPS tunnel (max 2 attempts)
   for (let attempt = 1; attempt <= 2 && !shuttingDown; attempt++) {
     const url = await startLocalhostRunTunnel();
     if (url && (await verifyAndPublishCandidate(url))) return true;
-    await sleep(3000);
+    await sleep(2500);
   }
   return false;
 }
